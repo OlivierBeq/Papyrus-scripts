@@ -923,11 +923,9 @@ def download_papyrus(outdir: str | Path | None = None,
                     dhash = entry['sha256']
                     fpath = _file_path(papyrus_version_root, ftype, dname)
 
-                    # Skip entirely if already converted to Parquet by a
-                    # previous call (the .xz original was deliberately
-                    # deleted in that case).
+                    # Skip if already converted to Parquet, unless the .xz is wanted too.
                     parquet_path = _parquet_sibling(fpath)
-                    if parquet_path is not None and parquet_path.is_file():
+                    if not keep_xz and parquet_path is not None and parquet_path.is_file():
                         if progress:
                             pbar.update(dsize)
                         continue

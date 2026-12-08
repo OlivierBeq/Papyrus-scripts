@@ -2064,10 +2064,23 @@ class TestDownloadPapyrusFileAlreadyPresent(unittest.TestCase):
         (version_root / 'proteins.tsv.parquet').touch()
         with patch('src.papyrus_scripts.download.assert_sha256sum', return_value=True):
             download.download_papyrus(
-                outdir=self._tmpdir.name, version='2022.04.2', progress=True, keep_xz=True,
+                outdir=self._tmpdir.name, version='2022.04.2', progress=True,
                 nostereo=False, stereo=False, only_pp=False, descriptors=None,
             )
         self.assertNotIn('u:proteins', self.requested_urls)
+
+    def test_keep_xz_downloads_missing_xz_even_if_parquet_exists(self):
+        version_root = Path(self._tmpdir.name) / 'papyrus' / '2022.04.2'
+        version_root.mkdir(parents=True)
+        (version_root / 'proteins.tsv.parquet').touch()
+        with patch('src.papyrus_scripts.download.assert_sha256sum', return_value=True):
+            download.download_papyrus(
+                outdir=self._tmpdir.name, version='2022.04.2', progress=False, keep_xz=True,
+                nostereo=False, stereo=False, only_pp=False, descriptors=None,
+            )
+        self.assertIn('u:proteins', self.requested_urls)
+        self.assertTrue((version_root / 'proteins.tsv.xz').is_file())
+        self.assertTrue((version_root / 'proteins.tsv.parquet').is_file())
 
     def test_intact_file_on_disk_with_matching_hash_is_not_redownloaded(self):
         # progress=True also exercises the pbar.update() on this skip path.
