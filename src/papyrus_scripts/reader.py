@@ -17,6 +17,7 @@ from .utils.IO import (
     _prefer_parquet,
     _set_root_folder,
     convert_xz_to_parquet,
+    data_type_section_default,
     load_data_type_schemas,
     locate_file,
     papyrus_version_module,
@@ -36,28 +37,16 @@ def _scan_tabular(
     filepath: Path,
     total: int | None = None,
     keep_original_files: bool = True,
+    default_dtype: object | None = None,
     **read_kw,
 ) -> pl.LazyFrame:
     """Return a lazy scan of a Papyrus tabular file.
 
-    Scans a pre-converted ``.parquet`` file directly (dtypes are embedded,
-    *read_kw* is unused). A ``.xz`` original with no ``.parquet`` sibling yet
-    (data downloaded before this project converted tabular files, or with
-    ``keep_xz=True``) is converted once, via the same memory-bounded chunked
-    conversion ``download_papyrus`` uses, and the resulting Parquet file is
-    scanned lazily instead - handing Polars the whole decompressed CSV
-    content in memory (the only way to give ``pl.scan_csv`` ``.xz`` data,
-    since it only decompresses ``.gz`` natively) defeats laziness entirely
-    and OOMs on multi-GB Papyrus files. ``.gz``/uncompressed originals are
-    scanned directly since Polars streams those without materialising the
-    whole file first.
+    .xz files are converted to Parquet first.
 
-    :param total: expected row count, forwarded to
-        :func:`~papyrus_scripts.utils.IO.convert_xz_to_parquet`'s progress
-        bar - without it tqdm.notebook shows a placeholder bar stuck at
-        "full" while conversion is still running.
-    :param keep_original_files: if ``False``, delete the ``.xz`` once its
-        ``.parquet`` counterpart is confirmed present
+    :param total: expected row count, for the progress bar
+    :param keep_original_files: if False, delete the .xz once converted
+    :param default_dtype: dtype of columns absent from *schema_overrides*
     """
     if filepath.suffix == '.parquet':
         return pl.scan_parquet(filepath)
@@ -68,6 +57,7 @@ def _scan_tabular(
                 filepath, parquet_path,
                 separator=read_kw.get('separator', '\t'),
                 schema_overrides=read_kw.get('schema_overrides'),
+                default_dtype=default_dtype,
                 null_values=read_kw.get('null_values'),
                 progress=True,
                 total=total,
@@ -160,11 +150,15 @@ def _read_one_mol_descriptor(
     read_kw: dict = dict(separator='\t')
     if schema:
         read_kw['schema_overrides'] = schema
+    default_dtype = data_type_section_default(schema_key) if schema_key is not None else None
     picked = _prefer_parquet(files)
     # schema_key doubles as the data_size.json key (see download.py's
     # _SIZE_KEY_BY_FTYPE/_SCHEMA_KEY_BY_FTYPE).
     total = sizes.get(schema_key) if schema_key is not None else None
-    data: pl.LazyFrame = _scan_tabular(picked, total=total, keep_original_files=keep_original_files, **read_kw)
+    data: pl.LazyFrame = _scan_tabular(
+        picked, total=total, keep_original_files=keep_original_files,
+        default_dtype=default_dtype, **read_kw,
+    )
     if ids is not None:
         data = data.filter(pl.col(id_col).is_in(ids))
     return data if lazy else data.collect()
@@ -212,6 +206,7 @@ def read_papyrus(
     data      = _scan_tabular(
         picked, total=total, keep_original_files=keep_original_files,
         separator='\t', schema_overrides=schema,
+        default_dtype=data_type_section_default('papyrus'),
     )
     return data if chunksize is not None else data.collect()
 
@@ -593,6 +588,7 @@ def _read_unirep(
     df = _scan_tabular(
         Path(filepath), total=total, keep_original_files=keep_original_files,
         separator='\t', schema_overrides=schema,
+        default_dtype=data_type_section_default('unirep'),
     ).collect()
     if 'TARGET_NAME' in df.columns:
         df = df.rename({'TARGET_NAME': 'target_id'})

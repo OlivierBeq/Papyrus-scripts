@@ -25,6 +25,7 @@ from .utils.IO import (
     enough_disk_space,
     get_disk_space,
     get_papyrus_links,
+    data_type_section_default,
     load_data_type_schemas,
     new_session,
     notebook_safe_ncols,
@@ -37,10 +38,7 @@ from .utils.IO import (
 _CHUNKSIZE = 1_048_576  # 1 MB per streaming chunk
 _RETRIES = 3
 
-#: Maps a logical file-type key to the section of data_types.json holding
-#: its column dtypes, for file types whose dtypes are known ahead of time.
-#: Absent keys (e.g. 'proteins', 'proteins_prodec') convert with inferred
-#: dtypes instead.
+#: Map of identifiers in .data_types.json
 _SCHEMA_KEY_BY_FTYPE = {
     'papyrus++':       'papyrus',
     '2D_papyrus':      'papyrus',
@@ -51,7 +49,9 @@ _SCHEMA_KEY_BY_FTYPE = {
     '3D_mordred':      'mordred_3D',
     '2D_fingerprint':  'ECFP6',
     '3D_fingerprint':  'E3FP',
+    'proteins':        'proteins',
     'proteins_unirep': 'unirep',
+    'proteins_prodec': 'prodec',
 }
 
 #: File types whose reader keeps empty-string cells distinct from nulls
@@ -528,6 +528,7 @@ def _convert_worker(
                         fpath, parquet_path,
                         separator='\t',
                         schema_overrides=task['schema_overrides'],
+                        default_dtype=task['default_dtype'],
                         null_values=task['null_values'],
                         on_progress=on_progress,
                         on_reset=(
@@ -996,12 +997,12 @@ def download_papyrus(outdir: str | Path | None = None,
                     # downloading first.
                     if not keep_xz and parquet_path is not None:
                         if not metadata_loaded:
-                            dtype_file = papyrus_version_root.join(name='data_types.json')
-                            if dtype_file.is_file():
-                                schemas = load_data_type_schemas(papyrus_version_root)
+                            # Dtypes come from this project's own data_types.json
+                            schemas = load_data_type_schemas(version=pv)
+                            size_file = papyrus_version_root.join(name='data_size.json')
+                            if size_file.is_file():
                                 # data_size.json is always written as a JSON object.
-                                sizes = cast(dict, read_jsonfile(papyrus_version_root.join(name='data_size.json')))
-                                metadata_loaded = True
+                                sizes = cast(dict, read_jsonfile(size_file))
                                 # Sum per-ftype row counts into the real total,
                                 # unless any is unknown (avoid understating it).
                                 if progress and converting_pbar is not None and to_convert_ftypes:
@@ -1012,12 +1013,17 @@ def download_papyrus(outdir: str | Path | None = None,
                                     if all(n is not None for n in per_file_rows):
                                         # reset() syncs the widget's max too, unlike plain `.total =`.
                                         converting_pbar.reset(total=sum(per_file_rows))
+                            metadata_loaded = True
                         if task_queue is None:
                             raise RuntimeError('task_queue not created')
+                        schema_key = _SCHEMA_KEY_BY_FTYPE.get(ftype)
                         _enqueue({
                             'fpath': fpath,
                             'parquet_path': parquet_path,
-                            'schema_overrides': schemas.get(_SCHEMA_KEY_BY_FTYPE.get(ftype)),
+                            'schema_overrides': schemas.get(schema_key),
+                            # Dtype of columns absent from the schema
+                            'default_dtype': data_type_section_default(schema_key)
+                                             if schema_key else None,
                             'null_values': _NULL_VALUES_BY_FTYPE.get(ftype),
                             'total_rows': _size_for_ftype(sizes, ftype, dhash),
                             # ftype (e.g. 'papyrus++', '2D_mold2') rather

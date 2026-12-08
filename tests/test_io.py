@@ -412,6 +412,120 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertEqual(result.num_rows, 0)
 
 
+class _StubXzToParquet:
+    """Stub for the xz_to_parquet module, recording calls and replaying progress."""
+
+    class SchemaError(RuntimeError):
+        pass
+
+    def __init__(self, row_totals=(), raise_schema_error=False):
+        self.calls = []
+        self._row_totals = row_totals
+        self._raise_schema_error = raise_schema_error
+
+    def convert(self, input_path, output_path, **kwargs):
+        self.calls.append(kwargs)
+        if self._raise_schema_error:
+            raise self.SchemaError('file holds a column the schema does not name')
+        callback = kwargs.get('progress')
+        if callback is not None:
+            for running_total in self._row_totals:
+                callback({'rows': running_total, 'done': False})
+        Path(output_path).write_bytes(b'stub-parquet-bytes')
+        return {'rows_written': self._row_totals[-1] if self._row_totals else 0}
+
+
+class TestConvertXzToParquetDispatch(unittest.TestCase):
+    """convert_xz_to_parquet uses xz_to_parquet, falling back to pandas when needed."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.xz_path = Path(self._tmpdir.name) / 'test.tsv.xz'
+        frame = pl.DataFrame({
+            'connectivity': [f'C{i}' for i in range(20)],
+            'value': [float(i) for i in range(20)],
+        })
+        with lzma.open(self.xz_path, 'wb') as fh:
+            fh.write(frame.write_csv(separator='\t').encode())
+        self.out_path = Path(self._tmpdir.name) / 'test.parquet'
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    def test_forwards_the_expected_arguments(self):
+        stub = _StubXzToParquet()
+        schema = {'connectivity': pl.Utf8, 'value': pl.Float64}
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t',
+                schema_overrides=schema, default_dtype=pl.Float64,
+            )
+        self.assertEqual(len(stub.calls), 1)
+        kwargs = stub.calls[0]
+        self.assertEqual(kwargs['delimiter'], '\t')
+        self.assertEqual(kwargs['columns'], schema)
+        self.assertEqual(kwargs['default_dtype'], pl.Float64)
+        # A file may lack some schema columns
+        self.assertEqual(kwargs['missing_columns'], 'ignore')
+        # Some releases hold "1.0" in integer columns
+        self.assertTrue(kwargs['truncate_zero_decimals'])
+        # '' is rejected as an explicit null value
+        self.assertEqual(kwargs['null_values'], ['NA'])
+
+    def test_statistics_only_for_narrow_schemas(self):
+        narrow = _StubXzToParquet()
+        with mock.patch.object(IO, '_x2p', narrow):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t',
+                schema_overrides={f'c{i}': pl.Float64 for i in range(8)},
+            )
+        self.assertEqual(narrow.calls[0]['statistics'], 'chunk')
+
+        wide = _StubXzToParquet()
+        with mock.patch.object(IO, '_x2p', wide):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t',
+                schema_overrides={f'c{i}': pl.Float64 for i in range(500)},
+            )
+        self.assertEqual(wide.calls[0]['statistics'], 'none')
+
+    def test_on_progress_receives_deltas_not_running_totals(self):
+        stub = _StubXzToParquet(row_totals=(100, 250, 250, 400))
+        seen = []
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t',
+                on_progress=seen.append,
+            )
+        # A repeated running total is not reported
+        self.assertEqual(seen, [100, 150, 150])
+
+    def test_falls_back_when_empty_string_must_stay_a_value(self):
+        # xz_to_parquet always reads '' as null
+        stub = _StubXzToParquet()
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t', null_values=[],
+            )
+        self.assertEqual(stub.calls, [])
+        self.assertEqual(pl.read_parquet(self.out_path).height, 20)
+
+    def test_falls_back_when_package_is_not_installed(self):
+        with mock.patch.object(IO, '_x2p', None):
+            IO.convert_xz_to_parquet(self.xz_path, self.out_path, separator='\t')
+        self.assertEqual(pl.read_parquet(self.out_path).height, 20)
+
+    def test_schema_error_falls_back_instead_of_failing(self):
+        # Unknown columns are inferred by pandas rather than failing
+        stub = _StubXzToParquet(raise_schema_error=True)
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(self.xz_path, self.out_path, separator='\t')
+        self.assertEqual(len(stub.calls), 1)
+        result = pl.read_parquet(self.out_path)
+        self.assertEqual(result.height, 20)
+        self.assertEqual(result.columns, ['connectivity', 'value'])
+
+
 class TestConvertSdToParquet(unittest.TestCase):
     """convert_sd_to_parquet splits each SD record into its CTAB block and
     ``> <TAG>`` properties by a plain text scan (no RDKit involved).
@@ -555,20 +669,87 @@ class TestDataTypeNameStringSchema(unittest.TestCase):
             'Activity_ID': pl.Utf8, 'pchembl_value_Mean': pl.Float64, 'N': pl.Int64,
         })
 
-    def test_load_data_type_schemas_reads_real_shipped_format(self):
+
+class TestLoadDataTypeSchemas(unittest.TestCase):
+    """The schemas come from this project's own data_types.json."""
+
+    def test_reads_without_any_downloaded_file(self):
+        # The release's own data_types.json is not needed
         with tempfile.TemporaryDirectory() as d:
-            version_dir = Path(d) / 'papyrus' / '2022.04.2'
-            version_dir.mkdir(parents=True)
-            with open(version_dir / 'data_types.json', 'w') as fh:
-                json.dump({
-                    'papyrus': {'Activity_ID': 'str', 'pchembl_value_Mean': 'float'},
-                    'ECFP6': {'connectivity': 'str', 'ECFP6_1': 'int'},
-                }, fh)
             pv = IO.PapyrusVersion(version='2022.04.2')
             module = IO.papyrus_version_module(pv, root_folder=d)
             schemas = IO.load_data_type_schemas(module)
         self.assertEqual(schemas['papyrus']['pchembl_value_Mean'], pl.Float64)
-        self.assertEqual(schemas['ECFP6']['ECFP6_1'], pl.Int64)
+        self.assertEqual(schemas['papyrus']['Activity_ID'], pl.Utf8)
+
+    def test_version_argument_takes_precedence_over_module(self):
+        schemas = IO.load_data_type_schemas(version='2024.09.2')
+        self.assertEqual(schemas['papyrus']['Activity_ID'], pl.Utf8)
+
+    def test_accepts_a_papyrusversion_object(self):
+        # As passed by download_papyrus
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)  # no "unknown release"
+            schemas = IO.load_data_type_schemas(version=IO.PapyrusVersion(version='2022.11.4'))
+        self.assertEqual(schemas['mordred_2D']['ATS0Z'], pl.Float64)
+
+    def test_old_format_version_key_resolves_too(self):
+        # '05.6' is the old name of 2022.11.4
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            schemas = IO.load_data_type_schemas(version='05.6')
+        self.assertEqual(schemas['mordred_2D']['ATS0Z'], pl.Float64)
+
+    def test_resolves_dtypes_that_differ_between_releases(self):
+        # Many mordred and mold2 columns change dtype between releases.
+        self.assertEqual(IO.load_data_type_schemas(version='2022.11.3')['mordred_2D']['ATS0Z'], pl.Int64)
+        self.assertEqual(IO.load_data_type_schemas(version='2022.11.4')['mordred_2D']['ATS0Z'], pl.Float64)
+        self.assertEqual(IO.load_data_type_schemas(version='2022.08.3')['mold2']['D159'], pl.Float64)
+        self.assertEqual(IO.load_data_type_schemas(version='2024.09.2')['mold2']['D159'], pl.Int64)
+
+    def test_fills_gaps_the_released_schemas_leave(self):
+        # Columns no release types
+        s = IO.load_data_type_schemas(version='2022.08.3')
+        self.assertEqual(s['CDDD']['connectivity'], pl.Utf8)      # absent from the shipped CDDD section
+        self.assertEqual(s['E3FP']['InChIKey'], pl.Utf8)
+        self.assertEqual(s['unirep']['target_id'], pl.Utf8)       # shipped section keys it TARGET_NAME
+        # 'TopoPSA(NO)' is shipped truncated as 'TopoPSA(NO'
+        self.assertNotIn('TopoPSA(NO', s['mordred_2D'])
+        self.assertEqual(IO.data_type_section_default('mordred_2D'), pl.Float64)
+
+    def test_proteins_section_is_complete_though_never_shipped(self):
+        s = IO.load_data_type_schemas(version='2024.09.2')['proteins']
+        self.assertEqual(s['target_id'], pl.Utf8)
+        self.assertEqual(s['Length'], pl.Int32)
+        self.assertEqual(s['Sequence'], pl.Utf8)
+
+    def test_narrow_sections_are_enumerated_in_full(self):
+        # reader.py passes 'papyrus' to the Polars scan, so it must be complete
+        s = IO.load_data_type_schemas(version='2024.09.2')
+        self.assertEqual(len(s['papyrus']), 32)
+        for col in ('TID', 'doc_id', 'Year', 'all_doc_ids', 'all_years'):
+            self.assertIn(col, s['papyrus'])
+        self.assertEqual(s['papyrus']['Year'], pl.Int32)
+
+    def test_wide_sections_collapse_to_a_section_default(self):
+        # A section whose columns share one dtype lists only its exceptions.
+        s = IO.load_data_type_schemas(version='2024.09.2')
+        self.assertEqual(list(s['ECFP6']), ['connectivity'])
+        self.assertEqual(list(s['prodec']), ['target_id'])
+        self.assertEqual(IO.data_type_section_default('ECFP6'), pl.UInt8)
+        self.assertEqual(IO.data_type_section_default('prodec'), pl.Float64)
+
+    def test_fingerprint_bits_are_narrowed_to_uint8(self):
+        # Papyrus declares all 2048 bits as 'int', but they are 0 or 1.
+        self.assertEqual(IO.data_type_section_default('E3FP'), pl.UInt8)
+
+    def test_unknown_release_warns_and_falls_back_to_defaults(self):
+        with self.assertWarns(RuntimeWarning):
+            schemas = IO.load_data_type_schemas(version='2099.01.1')
+        self.assertEqual(schemas['papyrus']['Activity_ID'], pl.Utf8)
+
+    def test_section_default_is_none_for_unknown_section(self):
+        self.assertIsNone(IO.data_type_section_default('not_a_section'))
 
 
 class TestTypeEncoderDecoder(unittest.TestCase):

@@ -1361,6 +1361,7 @@ class TestConvertWorker(unittest.TestCase):
             'fpath': fpath,
             'parquet_path': Path(self._tmpdir.name) / f'{name}.tsv.parquet',
             'schema_overrides': None,
+            'default_dtype': None,
             'null_values': None,
             'total_rows': None,
             'desc': f'Converting {name}',
@@ -1373,6 +1374,7 @@ class TestConvertWorker(unittest.TestCase):
             'fpath': fpath,
             'parquet_path': Path(self._tmpdir.name) / f'{name}.sd.parquet',
             'schema_overrides': None,
+            'default_dtype': None,
             'null_values': None,
             'total_rows': None,
             'desc': f'Converting {name}',
@@ -1527,7 +1529,7 @@ class TestDownloadPapyrusConvertWorkerIntegration(unittest.TestCase):
         progress_queue = download.mp.Queue()
         task_queue.put({
             'fpath': fpath, 'parquet_path': parquet_path,
-            'schema_overrides': None, 'null_values': None,
+            'schema_overrides': None, 'default_dtype': None, 'null_values': None,
             'total_rows': 2, 'desc': 'Converting real.tsv.xz',
         })
         task_queue.put(download._CONVERSION_DONE)
