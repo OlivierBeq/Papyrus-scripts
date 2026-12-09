@@ -283,7 +283,8 @@ class _ReaderOfflineTests:
     def test_molecular_descriptors_mold2(self):
         df = reader.read_molecular_descriptors(desc_type='mold2', is3d=False, version=VERSION, source_path=self.ROOT)
         self.assertEqual(sorted(df['connectivity']), _CONNECTIVITY_IDS)
-        self.assertEqual(df.schema['D001'], pl.Int64)
+        # A file converted elsewhere keeps the dtypes that conversion chose.
+        self.assertTrue(df.schema['D001'].is_integer())
 
     def test_molecular_descriptors_cddd(self):
         df = reader.read_molecular_descriptors(desc_type='cddd', is3d=False, version=VERSION, source_path=self.ROOT)
@@ -533,6 +534,13 @@ class TestReaderAgainstRawXzFiles(_ReaderOfflineTests, unittest.TestCase):
     def tearDownClass(cls):
         cls._tmpdir.cleanup()
         cls._warnings_ctx.__exit__(None, None, None)
+
+    def test_the_project_schema_narrows_the_conversion(self):
+        # data_types.json types D001 as UInt8
+        df = reader.read_molecular_descriptors(
+            desc_type='mold2', is3d=False, version=VERSION, source_path=self.ROOT,
+        )
+        self.assertEqual(df.schema['D001'], pl.UInt8)
 
 
 class TestReaderAgainstParquetFiles(_ReaderOfflineTests, unittest.TestCase):

@@ -611,7 +611,8 @@ class TestLoadDataTypeSchemas(unittest.TestCase):
 
     #: A release's data_types.json, with a truncated and a mistyped key
     SHIPPED = {
-        'mold2':      {'connectivity': 'float', 'D001': 'int', 'D002': 'float'},
+        'mold2':      {'connectivity': 'float', 'D001': 'int', 'D002': 'float',
+                       'D900': 'int', 'D901': 'float'},
         'mordred_2D': {'ABC': 'float', 'nAcid': 'int', 'TopoPSA(NO': 'float'},
         'mordred_3D': {'InChIKey': 'object', 'ABC': 'int'},
     }
@@ -649,17 +650,31 @@ class TestLoadDataTypeSchemas(unittest.TestCase):
             schemas = IO.load_data_type_schemas(self._module())
         self.assertEqual(schemas['papyrus']['pchembl_value_Mean'], pl.Float64)
         self.assertEqual(schemas['papyrus']['Activity_ID'], pl.Utf8)
-        self.assertEqual(schemas['proteins']['Length'], pl.Int32)
+        self.assertEqual(schemas['proteins']['Length'], pl.UInt16)
 
     def test_descriptor_dtypes_come_from_the_release(self):
         # Many mordred and mold2 columns change dtype between releases.
         with warnings.catch_warnings():
             warnings.simplefilter('error', RuntimeWarning)
             s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
-        self.assertEqual(s['mold2']['D001'], pl.Int64)
-        self.assertEqual(s['mold2']['D002'], pl.Float64)
-        self.assertEqual(s['mordred_2D']['nAcid'], pl.Int64)
+        self.assertEqual(s['mold2']['D900'], pl.Int64)
+        self.assertEqual(s['mold2']['D901'], pl.Float64)
+        self.assertEqual(s['mordred_2D']['ABC'], pl.Float64)
         self.assertEqual(s['mordred_3D']['ABC'], pl.Int64)
+
+    def test_this_project_narrows_what_the_release_leaves_wide(self):
+        # Counts within 0..255
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
+        self.assertEqual(s['mold2']['D001'], pl.UInt8)
+        self.assertEqual(s['mordred_2D']['nAcid'], pl.UInt8)
+        self.assertEqual(s['mordred_3D']['nAcid'], pl.UInt8)
+
+    def test_a_fraction_is_kept_float_where_a_release_says_integer(self):
+        # Some releases type these 'int' although they hold fractions.
+        shipped = {'mordred_2D': {'MAXsssSiH': 'int', 'MINsssSiH': 'int', 'SsssSiH': 'int'}}
+        s = IO.load_data_type_schemas(self._module(shipped=shipped))
+        for col in ('MAXsssSiH', 'MINsssSiH', 'SsssSiH'):
+            self.assertEqual(s['mordred_2D'][col], pl.Float64)
 
     def test_this_project_overrides_the_release(self):
         # SHIPPED types mold2's join key 'float'; it is text.
@@ -675,7 +690,9 @@ class TestLoadDataTypeSchemas(unittest.TestCase):
     def test_missing_release_file_warns_and_leaves_the_default(self):
         with self.assertWarns(RuntimeWarning):
             s = IO.load_data_type_schemas(self._module())
-        self.assertEqual(s['mordred_2D'], {})
+        # Only the columns data_types.json lists are left.
+        self.assertNotIn('ABC', s['mordred_2D'])
+        self.assertEqual(s['mordred_2D']['nAcid'], pl.UInt8)
         self.assertEqual(IO.data_type_section_default('mordred_2D'), pl.Float64)
 
     def test_version_argument_locates_the_release_folder(self):
@@ -683,7 +700,7 @@ class TestLoadDataTypeSchemas(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter('error', RuntimeWarning)
             s = IO.load_data_type_schemas(version='2022.04.2')
-        self.assertEqual(s['mold2']['D001'], pl.Int64)
+        self.assertEqual(s['mold2']['D900'], pl.Int64)
 
     def test_accepts_a_papyrusversion_object(self):
         # As passed by download_papyrus
@@ -702,7 +719,7 @@ class TestLoadDataTypeSchemas(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter('error', RuntimeWarning)
             s = IO.load_data_type_schemas(version='05.6')
-        self.assertEqual(s['mold2']['D001'], pl.Int64)
+        self.assertEqual(s['mold2']['D900'], pl.Int64)
 
     def test_fills_gaps_the_released_schemas_leave(self):
         # Columns no release types
@@ -714,7 +731,7 @@ class TestLoadDataTypeSchemas(unittest.TestCase):
     def test_proteins_section_is_complete_though_never_shipped(self):
         s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))['proteins']
         self.assertEqual(s['target_id'], pl.Utf8)
-        self.assertEqual(s['Length'], pl.Int32)
+        self.assertEqual(s['Length'], pl.UInt16)
         self.assertEqual(s['Sequence'], pl.Utf8)
 
     def test_narrow_sections_are_enumerated_in_full(self):
@@ -723,7 +740,12 @@ class TestLoadDataTypeSchemas(unittest.TestCase):
         self.assertEqual(len(s['papyrus']), 32)
         for col in ('TID', 'doc_id', 'Year', 'all_doc_ids', 'all_years'):
             self.assertIn(col, s['papyrus'])
-        self.assertEqual(s['papyrus']['Year'], pl.Int32)
+        # Some files write the year as '2011.0'; it is still a whole number.
+        self.assertEqual(s['papyrus']['Year'], pl.UInt16)
+        self.assertEqual(s['papyrus']['pchembl_value_N'], pl.UInt16)
+        # These hold semicolon-joined values such as '0;0;1;0'.
+        for col in ('type_IC50', 'type_EC50', 'type_KD', 'type_Ki'):
+            self.assertEqual(s['papyrus'][col], pl.Utf8)
 
     def test_wide_sections_collapse_to_a_section_default(self):
         # A section whose columns share one dtype lists only its exceptions.
@@ -747,7 +769,7 @@ class TestLoadDataTypeSchemas(unittest.TestCase):
 
     def test_the_repo_file_stays_a_patch(self):
         # It corrects the released schemas, not restates them.
-        self.assertLess(IO._DATA_TYPES_FILE.stat().st_size, 20 * 1024)
+        self.assertLess(IO._DATA_TYPES_FILE.stat().st_size, 32 * 1024)
 
 
 class TestTypeEncoderDecoder(unittest.TestCase):
