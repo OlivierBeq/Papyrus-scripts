@@ -38,6 +38,9 @@ from .utils.IO import (
 _CHUNKSIZE = 1_048_576  # 1 MB per streaming chunk
 _RETRIES = 3
 
+#: (connect, read) timeouts in seconds
+_TIMEOUT = (10, 30)
+
 #: Map of identifiers in .data_types.json
 _SCHEMA_KEY_BY_FTYPE = {
     'papyrus++':       'papyrus',
@@ -940,16 +943,38 @@ def download_papyrus(outdir: str | Path | None = None,
                         success = False
                         remaining = _RETRIES
                         last_error: Exception | None = None
+                        # Bytes already on disk, to resume from
+                        resume = fpath.stat().st_size if fpath.is_file() else 0
+                        # Bytes of this file counted in pbar
+                        counted = 0
                         while not success and remaining > 0:
+                            if resume >= dsize:
+                                # Not resumable: a range past the end gives a 416
+                                fpath.unlink(missing_ok=True)
+                                resume = 0
+                            if resume == 0 and counted:
+                                # Starting over: uncount discarded bytes
+                                if progress:
+                                    pbar.update(-counted)
+                                counted = 0
                             try:
                                 res = session.get(
                                     durl,
                                     stream=True,
                                     verify=True,
+                                    timeout=_TIMEOUT,
+                                    headers={'Range': f'bytes={resume}-'} if resume else {},
                                 )
-                                with open(fpath, 'wb') as fh:
+                                res.raise_for_status()
+                                # A 200 means the range was ignored: start over
+                                resuming = resume > 0 and res.status_code == 206
+                                if progress:
+                                    pbar.update((resume if resuming else 0) - counted)
+                                counted = resume if resuming else 0
+                                with open(fpath, 'ab' if resuming else 'wb') as fh:
                                     for chunk in res.iter_content(chunk_size=_CHUNKSIZE):
                                         fh.write(chunk)
+                                        counted += len(chunk)
                                         if progress:
                                             pbar.update(len(chunk))
                                         if progress_queue is not None:
@@ -957,26 +982,40 @@ def download_papyrus(outdir: str | Path | None = None,
                                 success = assert_sha256sum(fpath, dhash)
                                 last_error = None
                             except requests.exceptions.RequestException as err:
-                                # Chunk failed mid-stream - retry like a hash mismatch.
+                                # Timed out, stalled or failed mid-stream.
                                 success = False
                                 last_error = err
 
                             if not success:
                                 remaining -= 1
-                                # Never leave a truncated file behind.
-                                fpath.unlink(missing_ok=True)
+                                status = getattr(
+                                    getattr(last_error, 'response', None), 'status_code', None,
+                                )
+                                if last_error is None:
+                                    # Complete but wrong: nothing worth resuming
+                                    reason = f'SHA256 mismatch for {dname}. '
+                                    keep_partial = False
+                                elif status == 416:
+                                    reason = f'Resume range rejected for {dname}. '
+                                    keep_partial = False
+                                else:
+                                    reason = f'Connection error downloading {dname}: {last_error}. '
+                                    keep_partial = True
+                                if keep_partial:
+                                    # Whatever arrived is a valid prefix
+                                    resume = fpath.stat().st_size if fpath.is_file() else 0
+                                else:
+                                    fpath.unlink(missing_ok=True)
+                                    resume = 0
                                 if progress:
-                                    if last_error is not None:
-                                        reason = f'Connection error downloading {dname}: {last_error}. '
+                                    if remaining <= 0:
+                                        nxt = f'All {_RETRIES} attempts failed.'
+                                    elif 0 < resume < dsize:
+                                        nxt = (f'Resuming from {resume / 1e6:,.0f} MB '
+                                               f'({remaining} left).')
                                     else:
-                                        reason = f'SHA256 mismatch for {dname}. '
-                                    msg = (
-                                            reason
-                                            + (f'Retrying ({remaining} left).'
-                                               if remaining > 0
-                                               else f'All {_RETRIES} attempts failed.')
-                                    )
-                                    pbar.write(msg)
+                                        nxt = f'Retrying ({remaining} left).'
+                                    pbar.write(reason + nxt)
 
                         if not success:
                             # pbar is intentionally left open here (not

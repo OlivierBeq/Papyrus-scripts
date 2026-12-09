@@ -18,6 +18,7 @@ import warnings
 import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -328,15 +329,25 @@ class TestDownloadPapyrusDiskSpaceCheck(unittest.TestCase):
         self.assertEqual(self.mocks['update_versions_json'].call_count, 2)
 
 
-class _FakeResponse:
-    def __init__(self, content: bytes):
+class _FakeResponseBase:
+    """The parts of requests.Response the download loop touches."""
+
+    status_code = 200
+
+    def raise_for_status(self):
+        return None
+
+
+class _FakeResponse(_FakeResponseBase):
+    def __init__(self, content: bytes, status_code: int = 200):
         self._content = content
+        self.status_code = status_code
 
     def iter_content(self, chunk_size):
         yield self._content
 
 
-class _SlowFakeResponse:
+class _SlowFakeResponse(_FakeResponseBase):
     """Like _FakeResponse, but streams in several delayed chunks - so the
     main download loop keeps polling _drain_progress_queue() for real wall
     time, long enough for an earlier file's conversion to genuinely overlap
@@ -2178,7 +2189,7 @@ class TestDownloadPapyrusFileAlreadyPresent(unittest.TestCase):
         # A dropped connection mid-stream must retry like a hash mismatch.
         attempts = {'n': 0}
 
-        class _ChunkErrorThenOkResponse:
+        class _ChunkErrorThenOkResponse(_FakeResponseBase):
             def iter_content(self, chunk_size):
                 attempts['n'] += 1
                 if attempts['n'] < 2:
@@ -2204,7 +2215,8 @@ class TestDownloadPapyrusFileAlreadyPresent(unittest.TestCase):
         version_root = Path(self._tmpdir.name) / 'papyrus' / '2022.04.2'
         self.assertTrue((version_root / 'proteins.tsv.xz').is_file())
 
-    def test_chunk_error_exhausts_retries_raises_and_cleans_up_truncated_file(self):
+    def test_chunk_error_exhausts_retries_raises_and_keeps_partial_for_resuming(self):
+        # The partial file is kept so the next run can resume it.
         def fake_get(url, **kwargs):
             self.requested_urls.append(url)
             if url == 'u:proteins':
@@ -2223,9 +2235,231 @@ class TestDownloadPapyrusFileAlreadyPresent(unittest.TestCase):
                 nostereo=False, stereo=False, only_pp=False, descriptors=None,
             )
         self.assertEqual(self.requested_urls.count('u:proteins'), download._RETRIES)
-        # No truncated file left behind to be mistaken for complete later.
+
+    def test_hash_mismatch_discards_the_file_instead_of_resuming_it(self):
+        # A complete-but-wrong file is not a valid prefix, so it is deleted.
+        seen_ranges = []
+
+        def fake_get(url, **kwargs):
+            self.requested_urls.append(url)
+            if url == 'u:proteins':
+                seen_ranges.append(kwargs.get('headers', {}).get('Range'))
+            content = self.zip_bytes if url == 'u:requirements' else b'x'
+            return _FakeResponse(content)
+
+        self.fake_session.get.side_effect = fake_get
+
+        def fake_sha(fpath, sha):
+            return fpath.name != 'proteins.tsv.xz'
+
+        with (
+            patch('src.papyrus_scripts.download.assert_sha256sum', side_effect=fake_sha),
+            self.assertRaises(OSError),
+        ):
+            download.download_papyrus(
+                outdir=self._tmpdir.name, version='2022.04.2', progress=False, keep_xz=True,
+                nostereo=False, stereo=False, only_pp=False, descriptors=None,
+            )
+        # Every attempt starts from scratch; none asks to resume.
+        self.assertEqual(seen_ranges, [None] * download._RETRIES)
         version_root = Path(self._tmpdir.name) / 'papyrus' / '2022.04.2'
         self.assertFalse((version_root / 'proteins.tsv.xz').exists())
+
+
+class TestDownloadPapyrusTimeoutAndResume(unittest.TestCase):
+    """Stalls raise; partial files resume with a Range request."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.body = b'0123456789'
+        self.files = {
+            '2022.04.2': {
+                'proteins': {
+                    'name': 'proteins.tsv.xz', 'url': 'u:proteins',
+                    'size': len(self.body), 'sha256': 'x',
+                },
+            },
+        }
+        self.version_root = Path(self._tmpdir.name) / 'papyrus' / '2022.04.2'
+        self.calls: list[dict] = []
+        self.fake_session = MagicMock()
+
+        patches = [
+            patch('src.papyrus_scripts.download.get_papyrus_links', return_value=self.files),
+            patch('src.papyrus_scripts.download.new_session', return_value=self.fake_session),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _run(self, **kwargs):
+        # disk_margin=0.0: avoid the low-disk-space prompt
+        download.download_papyrus(
+            outdir=self._tmpdir.name, version='2022.04.2', progress=False, keep_xz=True,
+            nostereo=False, stereo=False, only_pp=False, descriptors=None,
+            disk_margin=0.0, **kwargs,
+        )
+
+    def _record(self, url, **kwargs):
+        self.calls.append(kwargs)
+
+    def test_streaming_request_passes_a_timeout(self):
+        # Without a timeout, a silent server blocks forever
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return _FakeResponse(self.body)
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum', return_value=True):
+            self._run()
+        self.assertEqual(self.calls[0]['timeout'], download._TIMEOUT)
+        connect, read = download._TIMEOUT
+        self.assertGreater(connect, 0)
+        self.assertGreater(read, 0)
+
+    def test_first_attempt_sends_no_range(self):
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return _FakeResponse(self.body)
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum', return_value=True):
+            self._run()
+        self.assertEqual(self.calls[0].get('headers', {}), {})
+
+    def test_read_timeout_resumes_from_the_bytes_already_written(self):
+        class _StallThenFinish:
+            """Delivers 4 bytes, then stalls."""
+
+            status_code = 200
+
+            def __init__(self, chunks, status_code=200):
+                self._chunks = chunks
+                self.status_code = status_code
+
+            def raise_for_status(self):
+                return None
+
+            def iter_content(self, chunk_size):
+                yield from self._chunks
+                if self.status_code == 200:
+                    raise requests.exceptions.ReadTimeout('read timed out')
+
+        responses = [
+            _StallThenFinish([b'0123']),                    # stalls after 4 bytes
+            _StallThenFinish([b'456789'], status_code=206),  # resumes and completes
+        ]
+
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return responses[len(self.calls) - 1]
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum',
+                   side_effect=lambda fpath, sha: fpath.read_bytes() == self.body):
+            self._run()
+
+        self.assertEqual(len(self.calls), 2)
+        # The second attempt asks only for what is missing...
+        self.assertEqual(self.calls[1]['headers'], {'Range': 'bytes=4-'})
+        # ...and the result is appended, not written over the first 4 bytes.
+        self.assertEqual((self.version_root / 'proteins.tsv.xz').read_bytes(), self.body)
+
+    def test_partial_file_from_an_earlier_run_is_resumed(self):
+        # A previous run stalled and left a partial file.
+        self.version_root.mkdir(parents=True)
+        (self.version_root / 'proteins.tsv.xz').write_bytes(b'01234')
+
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return _FakeResponse(b'56789', status_code=206)
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum',
+                   side_effect=lambda fpath, sha: fpath.read_bytes() == self.body):
+            self._run()
+        self.assertEqual(self.calls[0]['headers'], {'Range': 'bytes=5-'})
+        self.assertEqual((self.version_root / 'proteins.tsv.xz').read_bytes(), self.body)
+
+    def test_server_ignoring_the_range_restarts_the_file(self):
+        # A 200 means the whole file is sent: it must not be appended.
+        self.version_root.mkdir(parents=True)
+        (self.version_root / 'proteins.tsv.xz').write_bytes(b'01234')
+
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return _FakeResponse(self.body, status_code=200)
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum',
+                   side_effect=lambda fpath, sha: fpath.read_bytes() == self.body):
+            self._run()
+        self.assertEqual(self.calls[0]['headers'], {'Range': 'bytes=5-'})
+        self.assertEqual((self.version_root / 'proteins.tsv.xz').read_bytes(), self.body)
+
+    def test_oversized_partial_file_is_discarded_rather_than_ranged(self):
+        # Longer than the published size: not resumable.
+        self.version_root.mkdir(parents=True)
+        (self.version_root / 'proteins.tsv.xz').write_bytes(b'0' * 99)
+
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return _FakeResponse(self.body)
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum',
+                   side_effect=lambda fpath, sha: fpath.read_bytes() == self.body):
+            self._run()
+        self.assertEqual(self.calls[0].get('headers', {}), {})
+        self.assertEqual((self.version_root / 'proteins.tsv.xz').read_bytes(), self.body)
+
+    def test_range_rejected_with_416_falls_back_to_a_full_download(self):
+        self.version_root.mkdir(parents=True)
+        (self.version_root / 'proteins.tsv.xz').write_bytes(b'01234')
+
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            if 'headers' in kwargs and kwargs['headers']:
+                err = requests.exceptions.HTTPError('416 Range Not Satisfiable')
+                err.response = SimpleNamespace(status_code=416)
+                raise err
+            return _FakeResponse(self.body)
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum',
+                   side_effect=lambda fpath, sha: fpath.read_bytes() == self.body):
+            self._run()
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls[0]['headers'], {'Range': 'bytes=5-'})
+        self.assertEqual(self.calls[1].get('headers', {}), {})
+        self.assertEqual((self.version_root / 'proteins.tsv.xz').read_bytes(), self.body)
+
+    def test_http_error_status_is_raised_instead_of_being_written_to_disk(self):
+        # An HTTP error body must never be written to the .xz file.
+        class _NotFound:
+            status_code = 404
+
+            def raise_for_status(self):
+                err = requests.exceptions.HTTPError('404 Not Found')
+                err.response = SimpleNamespace(status_code=404)
+                raise err
+
+            def iter_content(self, chunk_size):  # pragma: no cover - never reached
+                yield b'<html>not found</html>'
+
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return _NotFound()
+
+        self.fake_session.get.side_effect = fake_get
+        with (
+            patch('src.papyrus_scripts.download.assert_sha256sum', return_value=True),
+            self.assertRaises(OSError),
+        ):
+            self._run()
+        self.assertEqual(len(self.calls), download._RETRIES)
+        self.assertFalse((self.version_root / 'proteins.tsv.xz').exists())
 
 
 class TestDownloadPapyrusFailureDuringDownloadCleansUpConverter(unittest.TestCase):
