@@ -111,7 +111,7 @@ def model_metrics(model: RegressorMixin | ClassifierMixin,
 
     R2_0, R2_0_prime, K and k_prime are derived from
     Tropsha, A., & Golbraikh, A. (2010).
-    Predictive Quantitative Structure–Activity Relationships Modeling.
+    Predictive Quantitative Structure-Activity Relationships Modeling.
     In J.-L. Faulon & A. Bender (Eds.),
     Handbook of Chemoinformatics Algorithms.
     Chapman and Hall/CRC.

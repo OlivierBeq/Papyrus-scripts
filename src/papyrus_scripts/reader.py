@@ -65,19 +65,9 @@ def _scan_tabular(
         if not keep_original_files:
             filepath.unlink(missing_ok=True)
         return pl.scan_parquet(parquet_path)
-    # Default quoting (quote_char='"') is deliberately left enabled - some
-    # Papyrus columns (InChI_AuxInfo, doc_id/citation fields) legitimately
-    # hold values with an embedded literal '"' and even a literal newline,
-    # properly RFC4180-quoted by the exporter. Disabling quoting doesn't
-    # avoid a bug, it causes one: it corrupts those specific records by
-    # splitting one logical row into several garbage fragments instead of
-    # reconstructing the single multi-line record correctly.
+    # Keep quoting: some fields hold quoted values with embedded newlines
     return pl.scan_csv(filepath, **read_kw)
 
-
-# ---------------------------------------------------------------------------
-# Type aliases
-# ---------------------------------------------------------------------------
 
 #: A single eager DataFrame or a lazy scan (non-greedy).
 DataOrChunks = pl.DataFrame | pl.LazyFrame
@@ -85,10 +75,6 @@ DataOrChunks = pl.DataFrame | pl.LazyFrame
 #: Anything accepted as a ``version`` argument.
 VersionArg = str | PapyrusVersion
 
-
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
 
 def _resolve_version(
     version: VersionArg,
@@ -99,17 +85,7 @@ def _resolve_version(
     return process_data_version(version=version, root_folder=source_path)
 
 
-# ---------------------------------------------------------------------------
-# Molecular-descriptor helpers
-# ---------------------------------------------------------------------------
-
-#: {key: (pattern_tmpl, schema_key_tmpl, dims)} - *dims* lists which of
-#: {False (2D), True (3D)} Papyrus actually ships for this descriptor type.
-#: mold2/CDDD are 2D-only tools - Papyrus never publishes a 3D variant of
-#: either (confirmed against links.json: only '2D_mold2'/'2D_cddd' exist,
-#: no '3D_mold2'/'3D_cddd') - so desc_type='all' must skip them for
-#: is3d=True instead of unconditionally trying (and failing to find) a file
-#: that structurally never exists for this dataset.
+#: {key: (pattern_tmpl, schema_key_tmpl, available 2D/3D variants)}
 _MOL_DESC_REGISTRY = {
     'mold2':       (r'\d+\.\d+_combined_{dim}D_moldescs_mold2\.tsv.*',             'mold2',              (False,)),
     'mordred':     (r'\d+\.\d+_combined_{dim}D_moldescs_mordred{dim_int}D\.tsv.*', 'mordred_{dim_int}D', (False, True)),
@@ -164,10 +140,6 @@ def _read_one_mol_descriptor(
     return data if lazy else data.collect()
 
 
-# ---------------------------------------------------------------------------
-# Public readers
-# ---------------------------------------------------------------------------
-
 def read_papyrus(
     is3d: bool = False,
     version: VersionArg = 'latest',
@@ -182,8 +154,7 @@ def read_papyrus(
     :param version: dataset version to read
     :param plusplus: load the high-quality Papyrus++ subset (default: True)
     :param chunksize: when not ``None``, return a lazy :class:`~polars.LazyFrame`
-        instead of loading everything into memory.  The numeric value is no
-        longer used as a row count — any non-``None`` value enables lazy mode.
+        instead of loading everything into memory; the value itself is ignored.
     :param source_path: root directory for Papyrus data
     :param keep_original_files: keep the ``.tsv.xz`` original after conversion
     :raises ValueError: if the 3D Papyrus++ combination is requested
@@ -435,17 +406,6 @@ def read_molecular_structures(
     return _read_structures_chunked(sd_file, chunksize, ids, id_col, verbose)
 
 
-# ---------------------------------------------------------------------------
-# Local availability checks
-# ---------------------------------------------------------------------------
-#
-# Cheap, network-free, read-free checks of whether the file(s) a reader
-# above would need are already on disk - used by oop.py's _PapyrusSource to
-# decide whether a download is needed at all before committing to one
-# combined download_papyrus() call for everything a filter chain ends up
-# requesting (bioactivity/proteins plus any descriptors/structures), instead
-# of one download cycle per file type as each is first touched.
-
 def molecular_descriptors_available(
     desc_type: str,
     is3d: bool = False,
@@ -515,10 +475,6 @@ def molecular_structures_available(
         return False
 
 
-# ---------------------------------------------------------------------------
-# Internal structure readers
-# ---------------------------------------------------------------------------
-
 def _read_structures_full(
     sd_file: str | Path,
     ids: list[str] | None,
@@ -573,10 +529,6 @@ def _read_structures_chunked(
         if pbar is not None:
             pbar.close()
 
-
-# ---------------------------------------------------------------------------
-# Internal protein-descriptor readers
-# ---------------------------------------------------------------------------
 
 def _read_unirep(
     filepath: str | Path,

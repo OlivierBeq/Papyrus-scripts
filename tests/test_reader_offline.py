@@ -2,23 +2,7 @@
 
 """Extensive offline tests for papyrus_scripts.reader.
 
-Builds a small, realistic Papyrus version folder entirely locally (no
-network access, no real Papyrus download) and exercises every reader.py
-entry point against it: bioactivities (2D/3D/Papyrus++), protein targets,
-every molecular descriptor type (mold2, CDDD, mordred 2D/3D, ECFP6/E3FP,
-'all'), protein descriptors (unirep, custom), and molecular structures
-(SD files, 2D/3D, chunked reading).
-
-The fixture is built twice per scenario: once left as the raw
-``.tsv.xz``/``.sd.xz`` layout download_papyrus writes before conversion,
-and once with every file converted to ``.parquet`` and the ``.xz`` deleted
-(download_papyrus's default). Both must produce identical results.
-
-``data_types.json`` is built using the *real* plain lowercase type-name
-string format Papyrus actually ships (e.g. ``"float"``, ``"int"``), not the
-TypeEncoder/__type__ hydrated form - using the real format is what
-originally surfaced the to_polars_dtype bug this suite guards against
-(see TestDataTypeNameStringSchema in test_io.py).
+Runs every reader.py entry point on a small local release, as .xz and as .parquet.
 """
 
 import json
@@ -92,11 +76,7 @@ def build_fixture(root: Path) -> None:
     with open(root / 'papyrus' / 'versions.json', 'w') as fh:
         json.dump([VERSION], fh)
 
-    # ------------------------------------------------------------------
-    # Bioactivities: full 2D, full 3D, and a *different*, smaller Papyrus++
-    # subset - deliberately distinct row sets so a test can prove
-    # read_papyrus(plusplus=...) actually picks the right file.
-    # ------------------------------------------------------------------
+    # Bioactivities: 2D, 3D and Papyrus++, with distinct rows per file
     bioactivity_2d = pl.DataFrame({
         'Activity_ID': [f'A{i}' for i in range(1, 6)],
         'connectivity': (_CONNECTIVITY_IDS + _CONNECTIVITY_IDS)[:5],
@@ -136,9 +116,7 @@ def build_fixture(root: Path) -> None:
         bioactivity_3d,
     )
 
-    # ------------------------------------------------------------------
     # Protein targets
-    # ------------------------------------------------------------------
     protein_data = pl.DataFrame({
         'target_id': _TARGET_IDS,
         'UniProtID': ['P1_HUMAN', 'P2_HUMAN'],
@@ -150,10 +128,8 @@ def build_fixture(root: Path) -> None:
         protein_data,
     )
 
-    # ------------------------------------------------------------------
     # Molecular descriptors - 2D (keyed by connectivity, same 3 ids
     # everywhere so desc_type='all' can inner-join non-empty results)
-    # ------------------------------------------------------------------
     mold2 = pl.DataFrame({
         'connectivity': _CONNECTIVITY_IDS,
         'D001': [1, 2, 3],
@@ -181,9 +157,7 @@ def build_fixture(root: Path) -> None:
     })
     _write_xz_tsv(desc_dir / f'{PREFIX}_combined_2D_moldescs_ECFP6.tsv.xz', ecfp6)
 
-    # ------------------------------------------------------------------
     # Molecular descriptors - 3D (keyed by InChIKey)
-    # ------------------------------------------------------------------
     mordred_3d = pl.DataFrame({
         'InChIKey': _INCHIKEY_IDS,
         'ABC': [4.4, 5.5],
@@ -197,9 +171,7 @@ def build_fixture(root: Path) -> None:
     })
     _write_xz_tsv(desc_dir / f'{PREFIX}_combined_3D_moldescs_E3FP.tsv.xz', e3fp)
 
-    # ------------------------------------------------------------------
     # Protein descriptors - unirep
-    # ------------------------------------------------------------------
     unirep = pl.DataFrame({
         'TARGET_NAME': _TARGET_IDS,
         'UniRep64_AH_1': [0.11, 0.22],
@@ -207,9 +179,7 @@ def build_fixture(root: Path) -> None:
     })
     _write_xz_tsv(desc_dir / f'{PREFIX}_combined_prot_embeddings_unirep.tsv.xz', unirep)
 
-    # ------------------------------------------------------------------
     # Molecular structures - 2D and 3D SD files
-    # ------------------------------------------------------------------
     mols_2d = []
     for smi, conn in zip(['CCO', 'c1ccccc1', 'CCN'], _CONNECTIVITY_IDS, strict=True):
         mol = Chem.MolFromSmiles(smi)
@@ -228,10 +198,8 @@ def build_fixture(root: Path) -> None:
         struct_dir / f'{PREFIX}_combined_3D_set_with_stereochemistry.sd.xz', mols_3d,
     )
 
-    # ------------------------------------------------------------------
     # data_types.json - real shipped format: plain lowercase type names,
     # not TypeEncoder's __type__-hydrated form.
-    # ------------------------------------------------------------------
     _write_json(version_dir / 'data_types.json', {
         'papyrus': {
             'Activity_ID': 'str', 'connectivity': 'str', 'InChIKey': 'str',
@@ -249,9 +217,7 @@ def build_fixture(root: Path) -> None:
         },
     })
 
-    # ------------------------------------------------------------------
     # data_size.json
-    # ------------------------------------------------------------------
     _write_json(version_dir / 'data_size.json', {
         'papyrus_++': 3, 'papyrus_2D': 5, 'papyrus_3D': 3, 'papyrus_proteins': 2,
         'structures_2D': 3, 'structures_3D': 2,
@@ -273,18 +239,10 @@ def convert_all_tabular_to_parquet(root: Path) -> None:
         xz_path.unlink()
 
 
-# ---------------------------------------------------------------------------
-# Shared test bodies, run once against the raw .xz layout and once against
-# the Parquet-converted layout (see the two concrete TestCase subclasses
-# below).
-# ---------------------------------------------------------------------------
-
 class _ReaderOfflineTests:
     """Mixin with every test_* method; ROOT is set by concrete subclasses."""
 
     ROOT: str
-
-    # -- bioactivities -----------------------------------------------
 
     def test_read_papyrus_2d_full(self):
         df = reader.read_papyrus(is3d=False, plusplus=False, version=VERSION, source_path=self.ROOT)
@@ -317,14 +275,10 @@ class _ReaderOfflineTests:
         df = reader.read_papyrus(is3d=False, plusplus=False, version=VERSION, source_path=self.ROOT)
         self.assertEqual(df.schema['pchembl_value_Mean'], pl.Float64)
 
-    # -- protein targets -----------------------------------------------
-
     def test_read_protein_set(self):
         df = reader.read_protein_set(version=VERSION, source_path=self.ROOT)
         self.assertEqual(sorted(df['target_id']), _TARGET_IDS)
         self.assertEqual(set(df.columns), {'target_id', 'UniProtID', 'Organism', 'Sequence'})
-
-    # -- molecular descriptors: individual types ------------------------
 
     def test_molecular_descriptors_mold2(self):
         df = reader.read_molecular_descriptors(desc_type='mold2', is3d=False, version=VERSION, source_path=self.ROOT)
@@ -370,8 +324,6 @@ class _ReaderOfflineTests:
         self.assertIsInstance(lazy, pl.LazyFrame)
         self.assertTrue(lazy.collect().equals(eager))
 
-    # -- molecular descriptors: 'all' (join across every desc type) -----
-
     def test_molecular_descriptors_all_2d(self):
         # Expected: desc_type='all' without ids= warns.
         with warnings.catch_warnings():
@@ -397,8 +349,6 @@ class _ReaderOfflineTests:
     def test_molecular_descriptors_invalid_type_raises(self):
         with self.assertRaises(ValueError):
             reader.read_molecular_descriptors(desc_type='not_a_real_type', version=VERSION, source_path=self.ROOT)
-
-    # -- protein descriptors: unirep + custom ---------------------------
 
     def test_protein_descriptors_unirep(self):
         df = reader.read_protein_descriptors(desc_type='unirep', version=VERSION, source_path=self.ROOT)
@@ -442,11 +392,7 @@ class _ReaderOfflineTests:
         self.assertEqual(df['target_id'].to_list(), ['P1'])
 
     def _mock_prodec_transform(self) -> Transform:
-        """A Transform-like mock: real reader.py usage always passes a
-        Transform (not a bare Descriptor - its .Descriptor.is_sequence_valid
-        access only makes sense for a Transform, whose .Descriptor holds the
-        underlying descriptor).
-        """
+        """Return a mock ProDEC Transform."""
         descriptor = Mock(spec=Descriptor)
         descriptor.is_sequence_valid = Mock(return_value=True)
         transform = Mock(spec=Transform)
@@ -477,8 +423,6 @@ class _ReaderOfflineTests:
         reader.read_protein_descriptors(desc_type=transform, version=VERSION, source_path=self.ROOT)
         sequences_arg = transform.pandas_get.call_args.args[0]
         self.assertNotIn('MKV', sequences_arg)
-
-    # -- availability checks ----------------------------------------------
 
     def test_molecular_descriptors_available_true(self):
         self.assertTrue(
@@ -512,8 +456,6 @@ class _ReaderOfflineTests:
         self.assertTrue(
             reader.molecular_structures_available(is3d=True, version=VERSION, source_path=self.ROOT),
         )
-
-    # -- molecular structures --------------------------------------------
 
     def test_molecular_structures_2d(self):
         df = reader.read_molecular_structures(is3d=False, version=VERSION, source_path=self.ROOT, verbose=False)

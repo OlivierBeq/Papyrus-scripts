@@ -33,13 +33,8 @@ from tqdm.auto import tqdm
 
 try:
     import xz_to_parquet as _x2p
-except ImportError:  # pragma: no cover - the fallback path is tested separately
-    # No wheel or an unsupported CPU: fall back to pandas
-    _x2p = None
-
-# ---------------------------------------------------------------------------
-# HTTP session helpers
-# ---------------------------------------------------------------------------
+except ImportError:  # pragma: no cover
+    _x2p = None  # falls back to pandas
 
 #: Identifiable default, per API etiquette for scientific APIs (RCSB PDB,
 #: UniProt, ...): lets them contact us if a script misbehaves.
@@ -157,10 +152,6 @@ def new_session(retries: int = 5, backoff_factor: float = 0.25,
     return session
 
 
-# ---------------------------------------------------------------------------
-# Low-level file helpers
-# ---------------------------------------------------------------------------
-
 def sha256sum(filename: str | Path, blocksize: int = 65536) -> str:
     """Return the SHA-256 hex digest of a file."""
     digest = hashlib.sha256()
@@ -200,10 +191,6 @@ def read_jsonfile(json_infile: str | Path) -> dict | list:
         return json.load(fh)
 
 
-# ---------------------------------------------------------------------------
-# JSON encode/decode helpers that preserve Python type objects as values
-# ---------------------------------------------------------------------------
-
 class TypeEncoder(json.JSONEncoder):
     """Custom JSON encoder that serialises Python type objects as values."""
 
@@ -239,10 +226,6 @@ class TypeDecoder(json.JSONDecoder):
             return getattr(builtins, type_)
         return getattr(importlib.import_module(module), type_)
 
-
-# ---------------------------------------------------------------------------
-# Dtype-conversion helpers
-# ---------------------------------------------------------------------------
 
 _BUILTIN_TO_POLARS: dict = {
     str:   pl.Utf8,
@@ -380,10 +363,6 @@ def data_type_section_default(section: str) -> type[pl.DataType] | None:
     return to_polars_dtype(spec['default'])
 
 
-# ---------------------------------------------------------------------------
-# Disk-space helpers
-# ---------------------------------------------------------------------------
-
 def enough_disk_space(destination: str | Path, required: int, margin: float = 0.10) -> bool:
     """Check whether *destination*'s drive has enough headroom.
 
@@ -404,12 +383,8 @@ def get_disk_space(destination: str | Path) -> int:
     return free
 
 
-# ---------------------------------------------------------------------------
-# Remote-file helpers
-# ---------------------------------------------------------------------------
-
 def get_papyrus_links(offline: bool = False) -> dict:
-    """Return the mapping of Papyrus version → file metadata.
+    """Return the mapping of Papyrus version -> file metadata.
 
     When *offline* is False the function attempts to refresh the local
     ``links.json`` cache from GitHub before returning its contents.
@@ -462,26 +437,11 @@ def get_papyrus_aliases(offline: bool = False) -> pd.DataFrame:
     )
 
 
-# ---------------------------------------------------------------------------
-# PapyrusVersion
-# ---------------------------------------------------------------------------
-
 class PapyrusVersion:
     """Represents a specific release of the Papyrus dataset.
 
-    A version can be constructed from a version string (old format ``'05.4'``
-    or new alias format ``'2022.04'``, or the special value ``'latest'``), or
-    from a combination of source-inclusion flags.
-
-    Attributes set from the aliases table
-    (``_version_old_fmt``, ``_version``, ``revision``, ``chembl``, …) are
-    attached dynamically during ``__init__``.
-
-    The canonical string representation of a version is
-    ``'<alias>.<revision>'``, e.g. ``'2022.04.2'``.  Access it via the
-    :attr:`version` property.  The old two-part format (e.g. ``'05.4'``) is
-    available via the private attribute ``version_old_fmt`` and should only
-    be used internally when constructing pystow paths.
+    Built from an old ('05.4') or new ('2022.04') version string, 'latest', or
+    source-inclusion flags. Canonical form: '<alias>.<revision>', e.g. '2022.04.2'.
     """
 
     #: Class-level alias table, loaded once from the local cache.
@@ -523,10 +483,7 @@ class PapyrusVersion:
         """
         if version is not None:
             if version.lower() == 'latest':
-                # Two-step: find the highest alias, then the highest revision within it.
-                # A single query using revision.max() would compute the max over the
-                # full table (not the latest-alias subset) and fail when the latest
-                # alias does not have the globally highest revision number.
+                # Highest alias first, then its highest revision
                 latest_alias = self.aliases['alias'].max()
                 # revision is a string column; compare numerically so e.g. '10' > '9'
                 latest_rev = max(
@@ -557,10 +514,7 @@ class PapyrusVersion:
                 matches = self.aliases[
                     (self.aliases['version'] == version) | (self.aliases['alias'] == version)
                 ]
-                # Only warn when there is real ambiguity to resolve - a
-                # version/alias with a single known revision (true for every
-                # old-format string, e.g. '05.7', and for every alias so far)
-                # isn't "latest revision selected", it's the only one there is.
+                # Warn only if several revisions exist
                 if matches['revision'].nunique() > 1:
                     warnings.warn('Revision number not provided; latest revision selected.', stacklevel=2)
                 latest_rev = max(matches['revision'], key=int)
@@ -642,10 +596,6 @@ class PapyrusVersion:
             and version in self.aliases['version'].values
         )
 
-    # ------------------------------------------------------------------
-    # Properties
-    # ------------------------------------------------------------------
-
     @property
     def version(self) -> str:
         """Canonical version string ``'<alias>.<revision>'``, e.g. ``'2022.04.2'``."""
@@ -661,7 +611,7 @@ class PapyrusVersion:
         """Key for the pystow directory that stores this version's files.
 
         Returns the old-format string (e.g. ``'05.4'``) when the version was
-        originally specified in old format — preserving the on-disk layout
+        originally specified in old format - preserving the on-disk layout
         created by the previous PyPI release.  Otherwise returns the canonical
         new-format string (e.g. ``'2022.04.2'``), which always includes the
         revision number so that different revisions of the same alias never
@@ -675,10 +625,6 @@ class PapyrusVersion:
         latest_alias = self.aliases['alias'].max()
         latest_rev = max(self.aliases[self.aliases['alias'] == latest_alias]['revision'], key=int)
         return self._version == latest_alias and self.revision == latest_rev
-
-    # ------------------------------------------------------------------
-    # Class methods
-    # ------------------------------------------------------------------
 
     @classmethod
     def get_versions(cls, root_folder: str | Path | None = None) -> pd.DataFrame:
@@ -701,10 +647,6 @@ class PapyrusVersion:
             downloaded=[PapyrusVersion(version=v) in dwnld_versions for v in df.index],
         )
 
-    # ------------------------------------------------------------------
-    # Instance method
-    # ------------------------------------------------------------------
-
     def is_downloaded(self, root_folder: str | Path | None = None) -> bool:
         """Return True if this version has been downloaded locally.
 
@@ -712,10 +654,6 @@ class PapyrusVersion:
             (default: pystow's home directory)
         """
         return self in get_downloaded_versions(root_folder)
-
-    # ------------------------------------------------------------------
-    # Sorting / comparison
-    # ------------------------------------------------------------------
 
     def _sort_key(self) -> list[int]:
         return [int(u) for u in self.version.split('.')]
@@ -744,10 +682,6 @@ class PapyrusVersion:
         """Return an unambiguous, eval-able-looking representation."""
         return f'<PapyrusVersion version={self.version}>'
 
-
-# ---------------------------------------------------------------------------
-# Version-resolution helpers
-# ---------------------------------------------------------------------------
 
 def _sort_versions(versions: list[PapyrusVersion]) -> list[PapyrusVersion]:
     """Return *versions* sorted from oldest to newest."""
@@ -867,25 +801,15 @@ def process_data_version(
 
 
 def papyrus_version_module(pv: PapyrusVersion, root_folder: str | Path | None = None) -> pystow.Module:
-    """Return the pystow :class:`~pystow.Module` for *pv*'s on-disk folder.
+    """Return the pystow Module for *pv*'s on-disk folder.
 
-    This is the single place in the codebase that translates a
-    :class:`PapyrusVersion` into the ``pystow_path_key`` string required by
-    pystow for path construction - matching the folder name ``download_papyrus``
-    actually writes to (old-format only when *pv* was itself specified in old
-    format; the canonical new-format string otherwise).
-
-    :param pv: resolved :class:`PapyrusVersion`
+    :param pv: resolved PapyrusVersion
     :param root_folder: folder containing the bioactivity dataset
         (default: pystow's home folder)
     """
     _set_root_folder(root_folder)
     return pystow.module('papyrus', pv.pystow_path_key)
 
-
-# ---------------------------------------------------------------------------
-# Downloaded-file inventory
-# ---------------------------------------------------------------------------
 
 def get_downloaded_papyrus_files(root_folder: str | Path | None = None) -> pd.DataFrame:
     """Return a DataFrame describing which Papyrus files have been downloaded.
@@ -912,8 +836,7 @@ def get_downloaded_papyrus_files(root_folder: str | Path | None = None) -> pd.Da
     FileInfo = namedtuple('FileInfo', ('version_str', 'pv', 'short_name', 'file_name'))
     file_infos: list[FileInfo] = []
     for pv in downloaded_versions:
-        # Bug-fix: original used PapyrusVersion as a dict key into files_map,
-        # which is keyed by old-format strings → KeyError.
+        # files_map is keyed by old-format version strings
         version_files = files_map.get(pv.version_old_fmt, {})
         for ftype, fdata in version_files.items():
             if ftype not in _TRACKED:
@@ -934,10 +857,6 @@ def get_downloaded_papyrus_files(root_folder: str | Path | None = None) -> pd.Da
         )
     return pd.DataFrame(rows)
 
-
-# ---------------------------------------------------------------------------
-# File-location helper
-# ---------------------------------------------------------------------------
 
 def locate_file(dirpath: str | Path, regex_pattern: str) -> list[Path]:
     """Return all files in *dirpath* whose names match *regex_pattern*.
@@ -967,10 +886,6 @@ def _prefer_parquet(files: list[Path]) -> Path:
             return f
     return files[0]
 
-
-# ---------------------------------------------------------------------------
-# Row-count helper
-# ---------------------------------------------------------------------------
 
 def get_num_rows_in_file(
         filetype: str,
@@ -1033,10 +948,6 @@ def get_num_rows_in_file(
     }[descriptor_name]
 
 
-# ---------------------------------------------------------------------------
-# Compression-conversion utilities
-# ---------------------------------------------------------------------------
-
 def convert_xz_to_gz(
         input_file: str | Path,
         output_file: str | Path,
@@ -1047,7 +958,7 @@ def convert_xz_to_gz(
 
     :param input_file: path to the source ``.xz`` file
     :param output_file: path to write the ``.gz`` file
-    :param compression_level: gzip compression level (1–9, default 9)
+    :param compression_level: gzip compression level (1-9, default 9)
     :param progress: display a progress bar
     """
     if compression_level is None:
@@ -1084,14 +995,7 @@ def convert_xz_to_gz(
         tmp_file.unlink(missing_ok=True)
 
 
-#: Maps a polars dtype (as used in schema_overrides) to the pandas dtype
-#: name that preserves it through pd.read_csv -> pyarrow.Table.from_pandas.
-#: Nullable pandas extension types (capitalised: 'Int64', 'boolean', ...)
-#: are used for anything that isn't already nullable by nature (float,
-#: string) - a plain numpy 'int64' column can't hold NaN, so a chunk with
-#: even one missing value would silently upcast to float64 while a
-#: different chunk without one stays int64, and ParquetWriter.write_table()
-#: rejects the resulting schema mismatch between chunks.
+#: Map of polars dtypes to nullable pandas dtype names
 _POLARS_TO_PANDAS_DTYPE: dict = {
     pl.Utf8: 'string',
     pl.Float32: 'float32',
@@ -1107,23 +1011,12 @@ _POLARS_TO_PANDAS_DTYPE: dict = {
     pl.Boolean: 'boolean',
 }
 
-#: The nullable-integer pandas dtype names from the mapping above. A column
-#: whose real values include a decimal point, "NaN", or scientific notation
-#: (schema mistakes happen - the "right" dtype for a column can differ
-#: between Papyrus releases) crashes pandas' C parser outright if handed one
-#: of these dtypes directly ("cannot safely cast non-equivalent float64 to
-#: int64"), so convert_xz_to_parquet never does: see its docstring.
+#: Nullable-integer dtypes, read as float64 then cast back
 _NULLABLE_INT_DTYPES: frozenset = frozenset({
     'Int8', 'Int16', 'Int32', 'Int64', 'UInt8', 'UInt16', 'UInt32', 'UInt64',
 })
 
-#: Target cell count (rows * columns) per pd.read_csv chunk, used to scale
-#: *chunksize* down for wide tables so memory doesn't blow up (e.g. ECFP6's
-#: ~2048 int columns, read as 8-byte 'float64'). Sized to keep peak RSS
-#: comfortably under a 6 GB budget (benchmarked ~3.5 GB on a 500K-row x
-#: 2048-column file) while keeping chunks large enough to avoid per-chunk
-#: overhead (pd.read_csv block setup, pyarrow.Table conversion,
-#: ParquetWriter flush) dominating runtime on wide tables.
+#: Max cells (rows * columns) per pd.read_csv chunk
 _CHUNK_CELL_BUDGET: int = 100_000_000
 
 
@@ -1155,20 +1048,7 @@ def _downcast_integer_overrides(
         overrides: dict,
         forced_float_cols: set,
 ) -> str | None:
-    """Downcast *chunk*'s int-schema columns to their real nullable integer dtype, in place.
-
-    Every column in *overrides* mapped to one of :data:`_NULLABLE_INT_DTYPES`
-    is read leniently as plain numpy ``'float64'`` (see
-    :func:`convert_xz_to_parquet`), so it must be cast back to its intended
-    integer dtype here once the chunk is safely in hand. A column already
-    in *forced_float_cols* is known to hold genuine fractional values from
-    an earlier chunk and is left as-is.
-
-    :returns: the name of the first column found to hold a real fractional
-        value (not yet in *forced_float_cols*, so this is news) - the
-        caller must restart the conversion with it added there - or
-        ``None`` if every eligible column downcast cleanly.
-    """
+    """Downcast *chunk*'s int-schema columns in place; return the first holding a fraction."""
     for col, target in overrides.items():
         # A shared schema may name a column one file variant lacks.
         if col not in chunk.columns or target not in _NULLABLE_INT_DTYPES or col in forced_float_cols:
@@ -1210,7 +1090,7 @@ def convert_xz_to_parquet(
         on_progress: Callable[[int], None] | None = None,
         on_reset: Callable[[], None] | None = None,
 ) -> None:
-    r"""Losslessly convert an LZMA-compressed CSV/TSV file to Parquet.
+    """Losslessly convert an LZMA-compressed CSV/TSV file to Parquet.
 
     Uses xz_to_parquet, else falls back to pandas.
 
@@ -1317,20 +1197,10 @@ def _convert_xz_to_parquet_pandas(
         on_progress: Callable[[int], None] | None = None,
         on_reset: Callable[[], None] | None = None,
 ) -> None:
-    r"""Pandas fallback of convert_xz_to_parquet."""
+    """Pandas fallback of convert_xz_to_parquet."""
     input_file = Path(input_file)
     output_file = Path(output_file)
-    # Written under a different name and only moved to *output_file* (an
-    # atomic filesystem rename) once every chunk has been written - a plain
-    # try/finally cleanup is not enough here, since a hard kill (e.g. the
-    # OOM killer) skips all Python exception handling entirely and would
-    # still leave a truncated, invalid file sitting at *output_file* for
-    # download_papyrus's "does the .parquet already exist" skip-check to
-    # mistake for a completed conversion on every subsequent run.
-    # Unique per call (pid + random suffix) so two concurrent conversions of
-    # the same output_file (e.g. two processes lazily reading it via
-    # reader.py) never collide; any other stale '.converting' file from a
-    # prior crashed run is cleaned up below too, so it can't accumulate.
+    # Unique temporary file, renamed once complete
     tmp_parquet = output_file.with_name(f'{output_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.converting')
     for stale in output_file.parent.glob(f'{output_file.name}.*.converting'):
         stale.unlink(missing_ok=True)
@@ -1352,12 +1222,7 @@ def _convert_xz_to_parquet_pandas(
         widen_indeterminate_notebook_bar(pbar)
     try:
         while True:
-            # Every int-schema column is read as plain numpy 'float64' -
-            # never its real nullable integer dtype - regardless of
-            # forced_float_cols: see the docstring and
-            # _downcast_integer_overrides, which casts it back once each
-            # chunk is in hand. Plain 'float64' instead of pandas' nullable
-            # 'Float64': same null semantics, ~6x faster to parse (benchmarked).
+            # Integer columns are read as float64 and cast back later
             dtype = {
                 col: ('float64' if target in _NULLABLE_INT_DTYPES else target)
                 for col, target in overrides.items()
@@ -1372,30 +1237,8 @@ def _convert_xz_to_parquet_pandas(
             if on_reset is not None:
                 on_reset()
             try:
-                # Default quoting (respecting '"' as the CSV quote character) is
-                # deliberately left enabled: some Papyrus columns (InChI_AuxInfo,
-                # doc_id/citation fields) legitimately hold values that embed a
-                # literal '"' and even a literal newline, properly RFC4180-quoted
-                # by the exporter - disabling quoting (tried and reverted) does
-                # NOT just change a row count, it corrupts those specific records
-                # by splitting one logical row into several garbage fragments
-                # (confirmed on 05.5++_combined_set_without_stereochemistry.tsv
-                # of 2022.08.1: record BXNJHAXVSOCGBA_on_P68400_WT, cleanly
-                # reconstructed with quoting enabled, became 3 rows of mostly
-                # NaN/stray-quote garbage with quoting disabled). The resulting
-                # row count is lower than data_size.json's published count for
-                # this same reason - data_size.json's numbers are a naive
-                # physical line count, not quote-aware logical records.
-                # low_memory=False: pandas' C parser otherwise processes each
-                # chunksize-bounded chunk in smaller internal blocks of its
-                # own and infers dtypes per block, emitting a DtypeWarning
-                # straight to stderr (bypassing tqdm's write hooks) whenever
-                # two blocks of the *same* chunk disagree - on top of being
-                # spurious noise, that raw write lands mid-redraw of the
-                # progress bar above and forces tqdm to reprint a duplicate
-                # line. chunksize already bounds how much a single block
-                # reads at once, so disabling the extra internal splitting
-                # costs no meaningful memory here.
+                # Keep quoting: some fields hold embedded newlines.
+                # low_memory=False avoids DtypeWarnings breaking the progress bar
                 reader = pd.read_csv(
                     input_file, sep=separator, compression='xz', chunksize=chunksize,
                     dtype=dtype, na_values=na_values, keep_default_na=False,
@@ -1422,10 +1265,7 @@ def _convert_xz_to_parquet_pandas(
                     if on_progress is not None:
                         on_progress(len(chunk))
                 if drift is None and writer is None:  # pragma: no cover
-                    # Defensive: a header-only input still yields one empty
-                    # chunk from pd.read_csv(chunksize=...) (confirmed - so
-                    # writer is always set above), never zero chunks, but
-                    # keep this as a safety net in case that ever changes.
+                    # Defensive: a header-only input still yields one chunk
                     empty = pd.read_csv(
                         input_file, sep=separator, compression='xz', nrows=0, dtype=dtype,
                     )
@@ -1502,28 +1342,15 @@ def convert_sd_to_parquet(
 ) -> None:
     """Losslessly convert an LZMA-compressed SD file to a structures Parquet file.
 
-    Each row holds one molecule's SD tag properties as string columns, plus
-    a ``'ctab'`` column with the raw MDL connection-table block, stored as
-    ``large_binary`` (avoids the ~2 GB per-array overflow risk of a plain
-    32-bit-offset string/binary column at multi-million-row scale, and
-    skips UTF-8 validation - a CTAB is opaque bytes, and RDKit's
-    ``MolFromMolBlock`` accepts them directly). Parsing is a plain text
-    split on SD's own ``$$$$``/``M  END``/``> <TAG>`` structure - no RDKit
-    involved, so the CTAB is preserved exactly and no molecule is built.
+    One row per molecule: SD tags as strings and the raw CTAB in a 'ctab' column.
 
-    Two passes: the first scans for the union of SD tag names (needed to
-    fix the Parquet schema upfront), the second streams and writes
-    *chunksize*-row batches.
-
-    :param input_file: path to the source ``.sd.xz`` file
-    :param output_file: path to write the ``.parquet`` file (written
-        atomically, like :func:`convert_xz_to_parquet`)
+    :param input_file: path to the source .sd.xz file
+    :param output_file: path to write the .parquet file
     :param chunksize: molecules per write batch
     :param progress: display a progress bar while converting
-    :param desc: progress bar label; defaults to *input_file*'s name
-    :param position: ``tqdm`` line offset, for coexisting with another bar
-    :param total: expected molecule count, shown in the bar; an
-        approximation is fine
+    :param desc: progress bar label
+    :param position: tqdm line offset
+    :param total: expected molecule count
     :param leave: keep the finished bar visible after this function returns
     :param ncols: fixed bar width in characters
     :param on_progress: called with each chunk's row count (a delta) - lets
@@ -1617,7 +1444,7 @@ def convert_gz_to_xz(
 
     :param input_file: path to the source ``.gz`` file
     :param output_file: path to write the ``.xz`` file
-    :param compression_level: LZMA compression preset (0–9, default 6)
+    :param compression_level: LZMA compression preset (0-9, default 6)
     :param extreme: apply the LZMA extreme-compression flag
     :param progress: display a progress bar
     """

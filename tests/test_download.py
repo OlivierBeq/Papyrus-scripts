@@ -90,12 +90,7 @@ class TestPrintBanner(unittest.TestCase):
         self.assertTrue(lines[-1].startswith('└') and lines[-1].endswith('┘'))
 
     def test_title_row_aligns_with_body_rows_despite_the_emoji(self):
-        # Regression test: len() counts an emoji as one character, but
-        # terminals render it two columns wide - padding with plain
-        # .ljust() (len()-based) therefore under-pads the title row,
-        # visibly misaligning its right border relative to plain-text
-        # body rows. All rows (including rule lines) must occupy the same
-        # real display width.
+        # The emoji renders two columns wide
         output = self._render('📢', 'Some title', 'a plain body line')
         widths = {download._display_width(line) for line in output.splitlines() if line}
         self.assertEqual(len(widths), 1, f'rows have inconsistent display widths: {widths}')
@@ -204,12 +199,7 @@ class _StopEarlyError(Exception):
 
 
 class TestDownloadPapyrusStaleFormatNotice(unittest.TestCase):
-    """Regression test: the old-format-data notice always suggested
-    `papyrus clean --version all`, regardless of which old-format version(s)
-    were actually found on disk - wiping every locally downloaded version,
-    including ones with no old-format duplicate, when a user followed it
-    literally instead of just the stale one(s).
-    """
+    """The old-format notice suggests removing only stale versions."""
 
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -348,11 +338,7 @@ class _FakeResponse(_FakeResponseBase):
 
 
 class _SlowFakeResponse(_FakeResponseBase):
-    """Like _FakeResponse, but streams in several delayed chunks - so the
-    main download loop keeps polling _drain_progress_queue() for real wall
-    time, long enough for an earlier file's conversion to genuinely overlap
-    with this one still downloading.
-    """
+    """Streams delayed chunks so conversions overlap downloads."""
 
     def __init__(self, content: bytes, n_chunks: int = 5, delay: float = 0.08):
         self._content = content
@@ -412,15 +398,7 @@ class _FakeProcess:
 
 
 class TestDownloadPapyrusQueuesConversionsAsItGoes(unittest.TestCase):
-    """Regression test: download_papyrus used to download every requested
-    file first and only then convert tabular ones to Parquet in a separate,
-    later pass - so with several files queued, the very first conversion
-    waited for every other file to finish downloading first, however small
-    it was. Each tabular file must now be queued for conversion right after
-    it finishes downloading instead, interleaved with the remaining
-    downloads, and a sentinel must be queued only once every file has been
-    handled.
-    """
+    """Files are queued as they land, the sentinel last."""
 
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -533,11 +511,7 @@ class TestDownloadPapyrusQueuesConversionsAsItGoes(unittest.TestCase):
         )
 
     def test_queued_tasks_use_the_short_ftype_as_progress_bar_label(self):
-        # Regression test: the progress bar label used to be the real
-        # filename (e.g. "2022.04.2++_combined_set_without_stereochemistry.tsv"),
-        # long enough on its own to overflow the fixed bar width before the
-        # bar itself even starts. It must be the short ftype key from
-        # links.json (e.g. "papyrus++") instead.
+        # The bar label must be the short ftype, not the long filename.
         download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
 
         task_queue = self._queues_created[0]
@@ -683,16 +657,7 @@ class _EmptyErrorQueue:
 
 
 class TestDownloadPapyrusSingleConvertingProgressBar(unittest.TestCase):
-    """download_papyrus shows two simultaneous, position-pinned bars -
-    'Downloading version X' at position=0 and 'Converting files' at
-    position=1 - both owned and rendered by this (parent) process only,
-    which is tqdm's well-supported case for stacked bars (see
-    _convert_worker's docstring for the multi-*process* rendering that
-    was tried and reverted instead - a different failure mode that
-    doesn't apply to two bars from one process). The 'Converting files'
-    bar must be constructed exactly once, up front (alongside the
-    converter process), at position=1.
-    """
+    """The converting bar (position 1) is built once, up front."""
 
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -990,12 +955,7 @@ class _SlowConsumerProcess:
             while True:
                 if first:
                     if self.first_delay:
-                        # Guarantee real backpressure regardless of thread
-                        # scheduling: leave the first task sitting
-                        # unconsumed in the maxsize=1 queue for a while, so
-                        # the producer (main thread) is certain to block on
-                        # its *next* put() before this thread ever calls
-                        # get().
+                        # Keep the maxsize=1 queue full so the producer blocks
                         time.sleep(self.first_delay)
                     first = False
                 task = self._task_queue.get()
@@ -1133,11 +1093,7 @@ class TestDownloadPapyrusBackpressureFeedback(unittest.TestCase):
     def test_shows_feedback_while_backpressured_instead_of_going_silent(self):
         download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=True)
 
-        # Some bar (download bar's postfix, or converting_pbar's
-        # description) must have received a non-empty, real (non-'?') live
-        # update reflecting actual conversion progress while task_queue.put()
-        # was blocked on the slow consumer - proving the wait is visible,
-        # not silent.
+        # Conversion progress must show while task_queue.put() is blocked
         statuses = [
             call.args[0]
             for m in self.pbar_mocks
@@ -1173,12 +1129,7 @@ class TestDownloadPapyrusShowsConversionProgressWhileStillDownloading(unittest.T
             zh.writestr('data_size.json', '{}')
         zip_bytes = zip_buf.getvalue()
 
-        # Both tabular files stream slowly (real wall time) - regardless of
-        # which one download_papyrus happens to download first (ordered_
-        # ftypes' order among non-readme/requirements files is set-iteration
-        # order, not guaranteed), the other one's still-active download
-        # overlaps with the first one's background conversion - the
-        # scenario the fix is about.
+        # Slow streams make downloads overlap with conversions
         content_by_url = {
             'https://example.org/readme': _FakeResponse(b'a readme'),
             'https://example.org/requirements': _FakeResponse(zip_bytes),
@@ -1298,14 +1249,6 @@ class TestDownloadPapyrusShowsConversionProgressWhileStillDownloading(unittest.T
         )
 
     def test_completion_triggers_a_single_refresh_not_two(self):
-        # Regression test: marking a file complete used to call
-        # set_description() (which forces its own unconditional refresh)
-        # immediately followed by update(1) (which forces another) - two
-        # consecutive cursor-repositioning writes for the same event, with
-        # nothing in between, which left the cursor one line off on Windows
-        # so the *next* redraw landed on a fresh line instead of
-        # overwriting in place. The description must now be set with
-        # refresh=False, letting update(1)'s own refresh be the only one.
         download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=True)
 
         converting_bars = [m for m in self.pbar_mocks if m._kwargs.get('desc') == 'Converting files']
@@ -1324,15 +1267,7 @@ class TestDownloadPapyrusShowsConversionProgressWhileStillDownloading(unittest.T
             )
 
     def test_download_bar_closes_after_converting_bar_not_before(self):
-        # Regression test: the download bar (position=0) used to close as
-        # soon as downloading finished, well before the still-active
-        # converting bar (position=1). tqdm's close() (leave=True, our
-        # default) writes an explicit, uncoordinated newline of its own
-        # after the bar's final state - a real newline a still-active
-        # position=1 bar has no way to account for in its own cursor math,
-        # permanently shifting it one row off for every redraw from that
-        # point on. Bars must close bottom-up: converting_pbar first, then
-        # the download bar last.
+        # Bars must close bottom-up.
         download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=True)
 
         download_bars = [m for m in self.pbar_mocks if 'Downloading version' in m._kwargs.get('desc', '')]
@@ -1438,14 +1373,7 @@ class TestConvertWorker(unittest.TestCase):
         self.assertEqual(progress_queue.items, [])
 
     def test_progress_true_reports_start_chunk_and_done_messages(self):
-        # Regression test: _convert_worker used to render its own tqdm bars
-        # in this (separate) process, concurrently with the parent's own
-        # download-progress bar - two independent processes each doing
-        # position-relative cursor math with no shared notion of the
-        # terminal's actual state, which drifted out of sync and left
-        # stray blank lines behind over time. It must instead report
-        # progress via progress_queue for the parent (the only process
-        # that renders anything) to consume.
+        # The worker reports over progress_queue; the parent draws all bars.
         task = self._task('a')
         task['total_rows'] = 10
         task_queue = _FakeQueue()

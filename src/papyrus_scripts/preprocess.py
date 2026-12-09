@@ -14,10 +14,6 @@ from tqdm.auto import tqdm
 from .fingerprint import Fingerprint, MorganFingerprint
 from .subsim_search import FPSubSim2
 
-# ---------------------------------------------------------------------------
-# Type aliases
-# ---------------------------------------------------------------------------
-
 #: Any of the two input forms accepted by every public filter.
 DataInput = pl.DataFrame | pl.LazyFrame
 #: The corresponding output form.
@@ -31,10 +27,6 @@ _ConcatHow = Literal[
 ]
 
 
-# ---------------------------------------------------------------------------
-# Input validation
-# ---------------------------------------------------------------------------
-
 def _validate_data_type(data: object) -> None:
     """Raise ``TypeError`` early (without touching any data) for a bad *data* argument."""
     if not isinstance(data, (pl.DataFrame, pl.LazyFrame)):
@@ -44,14 +36,7 @@ def _validate_data_type(data: object) -> None:
         )
 
 
-# ---------------------------------------------------------------------------
-# Type-narrowed join/concat helpers
-# ---------------------------------------------------------------------------
-#
-# polars' DataFrame.join()/pl.concat() overloads can't express "same
-# concrete type" for a DataFrame | LazyFrame union - narrowing via
-# isinstance here does it once, instead of a type: ignore per call site.
-
+# Narrow DataFrame | LazyFrame once, as polars' join/concat overloads can't
 def _safe_join(
         left: DataInput,
         right: DataInput,
@@ -81,15 +66,7 @@ def _safe_concat(parts: list[DataInput], *, how: _ConcatHow = 'diagonal') -> Dat
     raise TypeError('parts must be all pl.DataFrame or all pl.LazyFrame.')
 
 
-# ---------------------------------------------------------------------------
-# Papyrus++ column-injection helper
-# ---------------------------------------------------------------------------
-
-#: dtypes process_groups() computes for these columns - the raw Papyrus++
-#: file ships them pre-existing but as plain String (CSV default), so a row
-#: that skips re-aggregation (kept as-is) and a row that goes through
-#: process_groups() (genuinely Float64/Int64) would otherwise disagree on
-#: dtype when the two are later concatenated.
+#: dtypes process_groups() computes for these columns (String in Papyrus++ files).
 _PCHEMBL_STAT_DTYPES = {
     'pchembl_value_Mean': pl.Float64,
     'pchembl_value_StdDev': pl.Float64,
@@ -126,10 +103,6 @@ def _with_papyruspp_columns(data: DataInput) -> tuple[DataInput, list[str]]:
 
     return data, added
 
-
-# ---------------------------------------------------------------------------
-# Cell-size equalisation helpers
-# ---------------------------------------------------------------------------
 
 def equalize_cell_size_in_row(
     row: list,
@@ -244,10 +217,6 @@ def equalize_cell_size_in_column(
     return result if is_series_in else result.to_list()
 
 
-# ---------------------------------------------------------------------------
-# Activity-aggregation helpers
-# ---------------------------------------------------------------------------
-
 _COLS_TO_SPLIT = [
     'source', 'CID', 'AID',
     'type_IC50', 'type_EC50', 'type_KD', 'type_Ki', 'type_other',
@@ -322,10 +291,6 @@ def process_group(
     return process_groups(group, additional_columns)
 
 
-# ---------------------------------------------------------------------------
-# Row-type helpers  (kept for external callers; logic unchanged)
-# ---------------------------------------------------------------------------
-
 def is_activity_type(row: dict, activity_types: list[str]) -> bool:
     """Return True when *row* matches one of the *activity_types* unambiguously.
 
@@ -346,10 +311,6 @@ def is_multiple_types(row: dict, activity_types: list[str]) -> bool:
     """
     return any(';' in str(row[t]) for t in activity_types)
 
-
-# ---------------------------------------------------------------------------
-# Multi-source / multi-type splitting helper
-# ---------------------------------------------------------------------------
 
 def _validate_split_lengths(split: DataInput, split_cols: list[str], row_max_len: pl.Expr) -> None:
     """Raise ``ValueError`` if repeat-last padding would misattribute a value.
@@ -412,13 +373,7 @@ def _unnest_and_filter(
 
     excluded = df.select(['Activity_ID'] + [c for c in excl_cols if c != 'Activity_ID'])
 
-    # Split each semicolon-delimited column into a list, then pad every
-    # column to the row's own max length by repeating its last value
-    # (checked safe by _validate_split_lengths() below) - explode() requires
-    # matching per-row list lengths across the columns it explodes together.
-    # A null cell (e.g. type_other absent) splits to null, not a length-1
-    # list - fill_null([None]) gives it a length so it pads/explodes
-    # correctly instead of breaking explode's length-agreement requirement.
+    # Pad split lists to equal length per row, as explode() requires
     split = (
         df.select(['Activity_ID'] + split_cols)
         .with_columns([
@@ -458,10 +413,6 @@ def _unnest_and_filter(
     return result.select(final_cols)
 
 
-# ---------------------------------------------------------------------------
-# Public filters
-# ---------------------------------------------------------------------------
-
 def keep_quality(
         data: DataInput,
         min_quality: str = 'high',
@@ -488,7 +439,7 @@ def keep_source(
 ) -> DataOutput:
     """Keep only rows from the specified data source(s).
 
-    Aggregated statistics (mean, median, SEM …) are recomputed to reflect
+    Aggregated statistics (mean, median, SEM ...) are recomputed to reflect
     only the retained sources. Fully lazy: nothing is collected, so *data*
     can be a :class:`~polars.LazyFrame` and this stays chainable with other
     filters, evaluating only when the caller finally collects - except for a
@@ -516,11 +467,11 @@ def keep_source(
     matches = pl.col('source').str.to_lowercase().str.contains(source_pattern)
     is_multi = pl.col('source').str.contains(';')
 
-    # Binary-class records with a single matching source — keep as-is.
+    # Binary-class records with a single matching source - keep as-is.
     preserved_binary = data.filter(
         pl.col('Activity_class').is_not_null() & ~is_multi & matches,
     )
-    # Binary-class records with multiple sources — must be unnested first.
+    # Binary-class records with multiple sources - must be unnested first.
     multi_binary = data.filter(
         pl.col('Activity_class').is_not_null() & is_multi & matches,
     )
@@ -677,13 +628,13 @@ def keep_protein_class(
     :param protein_data: Papyrus protein-target DataFrame
     :param classes: protein class filter(s).
 
-        Each dict maps a level key (``'l1'``–``'l8'``, or ``'l?'`` for any
+        Each dict maps a level key (``'l1'``-``'l8'``, or ``'l?'`` for any
         level) to the desired class label.  Multiple keys in one dict are
         ANDed; a list of dicts is ORed.  Examples:
 
-        * ``{'l2': 'Kinase'}`` → all kinases
-        * ``[{'l2': 'Kinase'}, {'l1': 'Membrane receptor'}]`` → union
-        * ``{'l?': 'SLC'}`` → any level containing *SLC*
+        * ``{'l2': 'Kinase'}`` -> all kinases
+        * ``[{'l2': 'Kinase'}, {'l1': 'Membrane receptor'}]`` -> union
+        * ``{'l?': 'SLC'}`` -> any level containing *SLC*
 
         ``None`` returns *data* unfiltered.
     :param generic_regex: when True, ``'l?'`` patterns are matched as
@@ -894,10 +845,6 @@ def keep_not_contains(
     return data.filter(~expr.str.contains(value, literal=not regex))
 
 
-# ---------------------------------------------------------------------------
-# Similarity / substructure helpers
-# ---------------------------------------------------------------------------
-
 def _load_fpsubsim2(fpsubsim2_file: str | Path, fingerprint: Fingerprint | None) -> FPSubSim2:
     """Load an :class:`~subsim_search.FPSubSim2` database and validate *fingerprint*.
 
@@ -1066,10 +1013,6 @@ def keep_not_substructure(
     return data.filter(~pl.col('InChIKey').is_in(substructure_mols['InChIKey'].implode()))
 
 
-# ---------------------------------------------------------------------------
-# Materialisation
-# ---------------------------------------------------------------------------
-
 def consume_chunks(
         generator: pl.DataFrame | pl.LazyFrame | Iterator,
         progress: bool = True,
@@ -1077,9 +1020,9 @@ def consume_chunks(
 ) -> pl.DataFrame:
     """Materialise a lazy frame or a generator of DataFrames into one DataFrame.
 
-    * :class:`~polars.DataFrame` → returned as-is (already materialised).
-    * :class:`~polars.LazyFrame` → collected in one call via ``.collect()``.
-    * Generator of :class:`~polars.DataFrame` chunks → concatenated.
+    * :class:`~polars.DataFrame` -> returned as-is (already materialised).
+    * :class:`~polars.LazyFrame` -> collected in one call via ``.collect()``.
+    * Generator of :class:`~polars.DataFrame` chunks -> concatenated.
 
     :param generator: DataFrame, lazy frame, or iterator produced by one or
         more chained filter functions
@@ -1106,10 +1049,6 @@ def consume_chunks(
                 frames.append(inner)
     return pl.concat(frames, how='diagonal') if frames else pl.DataFrame()
 
-
-# ---------------------------------------------------------------------------
-# Y-scrambling
-# ---------------------------------------------------------------------------
 
 def yscrambling(
         data: DataInput,

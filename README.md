@@ -11,17 +11,17 @@
   [![DOI](https://img.shields.io/badge/DOI-10.1186/s13321--022--00672--x-blue)](https://doi.org/10.1186/s13321-022-00672-x)
 </div>
 
-A Python library for working with **Papyrus**, a large-scale curated dataset of bioactivity data aimed at machine learning applications. It handles downloading, versioning, and caching the dataset, and provides a fluent API to filter, search, and export exactly the subset you need — without ever loading the full dataset into memory.
+A Python library for working with **Papyrus**, a large-scale curated dataset of bioactivity data aimed at machine learning applications. It handles downloading, versioning and caching the dataset, and provides an API to filter, search and export a subset of it without loading the whole dataset into memory.
 
 ## ✨ Features
 
-- 🗂️ **Versioned dataset access** — download and cache specific Papyrus releases from Zenodo or 4TU, with automatic integrity checks.
-- 🔗 **Fluent filtering API** — chain quality, source, organism, protein-class and molecular filters over a lazy Polars pipeline; only what you keep gets materialized.
-- 🧬 **Proteins, structures & descriptors** — retrieve matching UniProt targets, 2D/3D compound structures, and precomputed molecular/protein descriptors in one call.
-- 🔍 **Similarity & substructure search** — build an indexed FPSim2/RDKit search database over the dataset, with CPU, GPU (CUDA), or auto-fallback search engines.
-- 🧠 **DNN-ready** — train PyTorch-based QSAR/PCM models on curated subsets, with y-scrambling and repeated seeds built in.
-- 💻 **CLI included** — download, convert and clean up dataset files without writing any Python.
-- 🔄 **Format-friendly** — transparent LZMA ↔ Gzip conversion and Parquet caching for tools that don't handle `.xz`.
+- 🗂️ **Versioned dataset access**: download and cache specific Papyrus releases from Zenodo or 4TU, with integrity checks.
+- 🔗 **Filtering API**: chain quality, source, organism, protein-class and molecular filters over a lazy Polars pipeline; only what is kept is materialized.
+- 🧬 **Proteins, structures and descriptors**: retrieve matching UniProt targets, 2D/3D compound structures and precomputed molecular/protein descriptors in one call.
+- 🔍 **Similarity and substructure search**: build an indexed FPSim2/RDKit search database over the dataset, with CPU, GPU (CUDA) or auto-fallback engines.
+- 🧠 **DNN models**: train PyTorch-based QSAR/PCM models on curated subsets, with y-scrambling and repeated seeds.
+- 💻 **CLI**: download, convert and clean up dataset files without writing any Python.
+- 🔄 **Format conversion**: LZMA to Gzip conversion and Parquet caching for tools that do not handle `.xz`.
 
 ## 📦 Installation
 
@@ -51,9 +51,9 @@ Optional extras enable additional functionality:
 
 > **Note:** `openbabel` (needed only for FP2/FP3/FP4 fingerprints) must be installed via conda-forge, not pip, when used alongside RDKit/FPSim2/cupy in the same environment: `conda install -c conda-forge openbabel`.
 >
-> **Note:** the `gpu` extra pins `cupy-cuda12x[ctk]`, whose `ctk` extra pulls in the CUDA 12.x toolkit as a pip package — no separate toolkit install needed, only an NVIDIA driver compatible with CUDA 12.x.
+> **Note:** the `gpu` extra pins `cupy-cuda12x[ctk]`, whose `ctk` extra pulls in the CUDA 12.x toolkit as a pip package, so no separate toolkit install is needed, only an NVIDIA driver compatible with CUDA 12.x.
 >
-> **Note:** on Windows, plain `pip install papyrus-scripts[dnn]` installs a CPU-only PyTorch build — CUDA-enabled Windows wheels aren't published on PyPI, only on PyTorch's own index. Get GPU support with:
+> **Note:** on Windows, plain `pip install papyrus-scripts[dnn]` installs a CPU-only PyTorch build: CUDA-enabled Windows wheels aren't published on PyPI, only on PyTorch's own index. Get GPU support with:
 > ```
 > pip install papyrus-scripts[dnn] --extra-index-url https://download.pytorch.org/whl/cu130
 > ```
@@ -174,7 +174,7 @@ remove_papyrus(papyrus_root=True)
 ## 📚 Learn more
 
 - [`simple_examples.ipynb`](https://github.com/OlivierBeq/Papyrus-scripts/blob/master/notebook_examples/simple_examples.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/OlivierBeq/Papyrus-scripts/blob/master/notebook_examples/simple_examples.ipynb)
-- [`matchRCSB.ipynb`](https://github.com/OlivierBeq/Papyrus-scripts/blob/master/notebook_examples/matchRCSB.ipynb) — matching Papyrus data against the Protein Data Bank [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/OlivierBeq/Papyrus-scripts/blob/master/notebook_examples/matchRCSB.ipynb)
+- [`matchRCSB.ipynb`](https://github.com/OlivierBeq/Papyrus-scripts/blob/master/notebook_examples/matchRCSB.ipynb): matching Papyrus data against the Protein Data Bank [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/OlivierBeq/Papyrus-scripts/blob/master/notebook_examples/matchRCSB.ipynb)
 - [`advanced_querying.ipynb`](https://github.com/OlivierBeq/Papyrus-scripts/blob/master/notebook_examples/advanced_querying.ipynb)
 - To reproduce the models, extraction pipeline and visualizations from the original publication, see [Papyrus-modelling](https://github.com/OlivierBeq/Papyrus-modelling).
 

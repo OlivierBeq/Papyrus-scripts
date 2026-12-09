@@ -82,12 +82,7 @@ from .utils.mol_reader import MolSupplier
 HAS_CUPY = importlib.util.find_spec('cupy') is not None
 cupy: ModuleType | None = None  # set by _ensure_cupy() on first use
 
-# ---------------------------------------------------------------------------
-# Parallel-pipeline tuning constants
-# ---------------------------------------------------------------------------
-# Queues are bounded so a full queue blocks put() naturally - Queue.qsize()
-# isn't portable (raises NotImplementedError on macOS).
-
+# Bounded queues block put() when full; Queue.qsize() isn't portable
 READER_BATCH_SIZE = 256
 """Molecules per reader->worker queue message."""
 
@@ -114,9 +109,6 @@ and only a modest size increase, but is too small to judge the prescreen's
 false-positive tradeoff at real scale - kept at the default pending
 re-validation on a realistically sized dataset."""
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
 
 def _check_optional_deps() -> None:
     """Raise :exc:`ImportError` when *tables* or *FPSim2* are unavailable."""
@@ -176,10 +168,7 @@ def _validate_fingerprints(
     :raises ValueError: if any element is not a :class:`~fingerprint.Fingerprint`
     """
     if fingerprint is None:
-        # Fingerprint (unlike a leaf subclass) always has subclasses, so
-        # derived() always returns a list here. Every concrete subclass
-        # overrides __init__ with its own no-argument signature; mypy only
-        # sees the abstract base's.
+        # derived() returns a list here; mypy misses subclasses' no-arg __init__
         return [fp() for fp in Fingerprint.derived()]  # type: ignore[union-attr,call-arg]
     if not isinstance(fingerprint, list):
         fingerprint = [fingerprint]
@@ -349,10 +338,6 @@ def _sort_into(filename: Path, tmp_filename: Path, filters: tb.Filters, stats: d
             pbar.close()
 
 
-# ---------------------------------------------------------------------------
-# FPSubSim2 — database creation and loading
-# ---------------------------------------------------------------------------
-
 class FPSubSim2:
     """Create, load, and extend a multi-fingerprint similarity/substructure database.
 
@@ -360,7 +345,7 @@ class FPSubSim2:
 
     * one or more fingerprint tables (for Tanimoto / Tversky similarity)
     * a serialised RDKit ``SubstructLibrary`` (for exact subgraph isomorphism)
-    * a molecule-ID → ``(connectivity, InChIKey)`` mapping table
+    * a molecule-ID -> ``(connectivity, InChIKey)`` mapping table
     """
 
     def __init__(self) -> None:
@@ -370,10 +355,6 @@ class FPSubSim2:
         self.is3d: bool | None = None
         self.sd_file: Path | None = None
         self.h5_filename: Path | None = None
-
-    # ------------------------------------------------------------------
-    # Construction
-    # ------------------------------------------------------------------
 
     def create_from_papyrus(
             self,
@@ -591,10 +572,6 @@ class FPSubSim2:
         else:
             self._single_process_create(fingerprint, progress, total, resolved_n_shards, pattern_holder_bits)
 
-    # ------------------------------------------------------------------
-    # Load
-    # ------------------------------------------------------------------
-
     def load(self, fpsubsim_path: str | Path) -> None:
         """Load an existing FPSubSim2 database file.
 
@@ -631,10 +608,6 @@ class FPSubSim2:
         # Invalidate the fingerprint cache so the next access re-reads the file.
         self._avail_fp: dict | None = None
 
-    # ------------------------------------------------------------------
-    # Internal: single-process creation
-    # ------------------------------------------------------------------
-
     def _single_process_create(
             self,
             fingerprint: list[Fingerprint],
@@ -654,7 +627,7 @@ class FPSubSim2:
             # shard_mol_ids[s][k] = true idnumber of shard s's k-th AddMol().
             shard_mol_ids: list[list[int]] = [[] for _ in range(n_shards)]
             mappings_table = h5file.root.mol_mappings
-            # Map each fingerprint repr → HDF5 table path (consistent key everywhere).
+            # Map each fingerprint repr -> HDF5 table path (consistent key everywhere).
             table_paths = {repr(fp): _fp_table_path(fp) for fp in fingerprint}
             fps = defaultdict(list)
             mappings = []
@@ -706,10 +679,6 @@ class FPSubSim2:
 
         sort_db_file(self.h5_filename, verbose=progress)
 
-    # ------------------------------------------------------------------
-    # Internal: parallel creation
-    # ------------------------------------------------------------------
-
     def _parallel_create(
             self,
             njobs: int,
@@ -739,7 +708,7 @@ class FPSubSim2:
         """
         if self.h5_filename is None:
             raise RuntimeError('h5_filename not set before _parallel_create()')
-        # Pass only (type, params) pairs to worker processes — instances are
+        # Pass only (type, params) pairs to worker processes - instances are
         # not safe to share across process boundaries.
         fp_specs = [(type(fp), fp.params) for fp in fingerprint]
         table_paths = {repr(fp): _fp_table_path(fp) for fp in fingerprint}
@@ -844,10 +813,6 @@ class FPSubSim2:
                 pbar.close()
 
         sort_db_file(self.h5_filename, verbose=progress)
-
-    # ------------------------------------------------------------------
-    # Fingerprint and substructure library access
-    # ------------------------------------------------------------------
 
     @property
     def available_fingerprints(self) -> dict:
@@ -973,10 +938,6 @@ class FPSubSim2:
             in_memory_fps=in_memory_fps, fps_sort=fps_sort,
         )
 
-    # ------------------------------------------------------------------
-    # Mutation helpers
-    # ------------------------------------------------------------------
-
     def add_fingerprint(
             self,
             fingerprint: Fingerprint,
@@ -987,7 +948,7 @@ class FPSubSim2:
         """Add a new fingerprint type to the database.
 
         :param fingerprint: the :class:`~fingerprint.Fingerprint` to add
-        :param papyrus_sd_file: SD file containing the structures
+        :param papyrus_sd_file: SD file the database was built from
         :param progress: display a progress bar
         :param total: molecule count for the progress bar
         """
@@ -1110,10 +1071,6 @@ class FPSubSim2:
         sort_db_file(self.h5_filename, verbose=progress)
 
 
-# ---------------------------------------------------------------------------
-# Substructure-library serialisation helpers
-# ---------------------------------------------------------------------------
-
 def _padding_for(data: bytes) -> int:
     """Return the number of zero bytes needed to align *data* to 8 bytes."""
     remainder = len(data) % 8
@@ -1130,10 +1087,6 @@ def _pad_to_int64(data: bytes) -> bytes:
     padding = _padding_for(data)
     return data + b'\x00' * padding if padding else data
 
-
-# ---------------------------------------------------------------------------
-# Multi-process worker functions (module-level so they are pickleable)
-# ---------------------------------------------------------------------------
 
 def _reader_process(
         sd_file: str,
@@ -1377,10 +1330,6 @@ def _subst_writer_process(
             )
 
 
-# ---------------------------------------------------------------------------
-# PyTables storage backend
-# ---------------------------------------------------------------------------
-
 class PyTablesMultiFpStorageBackend(BaseStorageBackend):
     """PyTables-backed storage backend for multi-fingerprint FPSubSim2 databases."""
 
@@ -1535,12 +1484,8 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
               )
 
 
-# ---------------------------------------------------------------------------
-# Mapping helper mixin
-# ---------------------------------------------------------------------------
-
 class _MappingMixin:
-    """Mixin that provides molecule-ID → Papyrus-identifier lookup."""
+    """Mixin that provides molecule-ID -> Papyrus-identifier lookup."""
 
     fp_filename: str | Path  # supplied by concrete subclass
 
@@ -1575,10 +1520,6 @@ class _MappingMixin:
             raise ValueError(f'Index {missing["idnumber"][0]} not found in the database.')
         return result
 
-
-# ---------------------------------------------------------------------------
-# Similarity search engines
-# ---------------------------------------------------------------------------
 
 class BaseMultiFpEngine(_MappingMixin, BaseEngine, ABC):
     """Abstract base for CPU and GPU similarity search engines."""
@@ -1786,10 +1727,6 @@ class FPSubSim2CudaEngine(BaseMultiFpEngine, FPSim2CudaEngine):
         )
 
 
-# ---------------------------------------------------------------------------
-# Substructure library with Papyrus identifier mapping
-# ---------------------------------------------------------------------------
-
 class PapyrusSubstructureLibrary(_MappingMixin, SubstructLibrary):
     """RDKit ``SubstructLibrary`` extended with Papyrus identifier lookup.
 
@@ -1855,10 +1792,6 @@ class PapyrusSubstructureLibrary(_MappingMixin, SubstructLibrary):
         """Alias for :meth:`GetMatches` with default parameters."""
         return self.GetMatches(query)
 
-
-# ---------------------------------------------------------------------------
-# Sharded substructure library
-# ---------------------------------------------------------------------------
 
 class PapyrusShardedSubstructureLibrary:
     """Substructure search across a sharded FPSubSim2 database.

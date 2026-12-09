@@ -492,10 +492,7 @@ def fpsubsim2(indir: str | None, output: str | None, version: tuple[str, ...], i
     """CLI to create a database for similarity and substructure searches."""
     if fingerprint_help:
         fp_name_list, fp_no_parameter_list, fp_parameter_list = [], [], []
-        # Fingerprint (unlike a leaf subclass) always has subclasses, so
-        # derived() always returns a list here. Every concrete subclass
-        # overrides __init__ with its own no-argument signature; mypy only
-        # sees the abstract base's.
+        # derived() returns a list here; mypy misses subclasses' no-arg __init__
         for fp_type in Fingerprint.derived():  # type: ignore[union-attr]
             try:
                 # Skip fingerprints whose optional dependencies (openbabel,
@@ -547,10 +544,7 @@ def fpsubsim2(indir: str | None, output: str | None, version: tuple[str, ...], i
                                      progress=verbose, njobs=njobs,
                                      )
     else:
-        # Fingerprint (unlike a leaf subclass) always has subclasses, so
-        # derived() always returns a list here. Every concrete subclass
-        # overrides __init__ with its own no-argument signature; mypy only
-        # sees the abstract base's.
+        # derived() returns a list here; mypy misses subclasses' no-arg __init__
         fp_correct_values = {}
         for fp_class in Fingerprint.derived():  # type: ignore[union-attr]
             try:
@@ -626,10 +620,7 @@ def convert(indir: str | None, version: str, format: str | None,
     xz_files = [f for f in version_dir.rglob('*') if f.is_file() and f.name.lower().endswith('.xz')]
     gz_files = [f for f in version_dir.rglob('*') if f.is_file() and f.name.lower().endswith('.gz')]
 
-    # Converting to Gzip needs the .xz originals - download_papyrus() deletes
-    # them by default after converting tabular files to Parquet, so their
-    # absence alongside .parquet files means they must be re-fetched rather
-    # than simply being missing/not-yet-downloaded.
+    # .xz originals are deleted after Parquet conversion
     if not xz_files and format in (None, 'gzip'):
         parquet_files = [f for f in version_dir.rglob('*.parquet') if f.is_file()]
         if parquet_files:
@@ -648,7 +639,7 @@ def convert(indir: str | None, version: str, format: str | None,
             format = 'xz'
         else:
             raise ValueError(
-                'Equal number of LZMA and GZIP files — please specify the output format.',
+                'Equal number of LZMA and GZIP files - please specify the output format.',
             )
 
     for filepath in version_dir.rglob('*'):

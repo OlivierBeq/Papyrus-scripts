@@ -120,14 +120,7 @@ class Fingerprint(ABC):
 
     @classmethod
     def derived(cls) -> type[Fingerprint] | list[type[Fingerprint]]:
-        """Return every leaf (non-abstract) subclass, recursively.
-
-        A leaf class (no subclasses of its own) returns itself directly
-        rather than a single-element list - callers that only ever invoke
-        this on :class:`Fingerprint` itself (which always has subclasses)
-        get a flat ``list``; the bare-class case only surfaces when calling
-        ``derived()`` directly on a leaf class.
-        """
+        """Return every leaf (non-abstract) subclass, recursively, or the class itself if a leaf."""
         if not cls.__subclasses__():
             return cls
         subclasses: list[type[Fingerprint]] = []

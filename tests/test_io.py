@@ -26,19 +26,7 @@ from src.papyrus_scripts.utils import IO
 
 
 class TestConvertXzToParquet(unittest.TestCase):
-    """convert_xz_to_parquet reads with pandas.read_csv(chunksize=...,
-    compression='xz') and writes each chunk via a streaming
-    pyarrow.parquet.ParquetWriter - no intermediate decompressed file ever
-    touches disk. Replaced an earlier implementation that decompressed to a
-    temp file first and used Polars' scan_csv(...).sink_parquet(...)
-    (falling back to splitting into row-bounded pieces above 2 GiB when
-    even that wasn't enough): benchmarked on an 8M-row/3.3 GB-decompressed
-    synthetic file, the old approach peaked at 3.2 GB RSS / 6.7 GB extra
-    disk vs. 379 MB RSS / 50 MB extra disk here, and separately OOM-killed
-    a real 39-47 GB Papyrus 3D bioactivity file (version 2024.09.1)
-    outright on a 31 GB-RAM machine - this implementation has no such
-    failure mode since it never materialises more than `chunksize` rows.
-    """
+    """convert_xz_to_parquet streams pandas.read_csv chunks to a ParquetWriter."""
 
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -47,15 +35,7 @@ class TestConvertXzToParquet(unittest.TestCase):
         self._tmpdir.cleanup()
 
     def test_unschema_dcolumn_with_late_na_does_not_crash(self):
-        # Regression test: real Papyrus releases have shipped columns
-        # absent from data_types.json (e.g. a "Year" column on the 3D
-        # bioactivity file of version 2024.09.1, holding literal "NA" for
-        # some rows). Unlike Polars, pandas has no nullable-by-default
-        # integer type - a numeric column containing NA/NaN upcasts to
-        # float64 rather than crashing, which is the expected, documented
-        # behavior here (not a bug): pass an explicit schema_overrides
-        # entry (e.g. pl.Int64, mapped to pandas' nullable "Int64") for any
-        # column that must stay integer-typed despite missing values.
+        # Upcast to float64
         years = [str(2000 + i % 20) for i in range(150)] + ['NA'] + ['2015'] * 10
         df = pl.DataFrame({
             'connectivity': [f'C{i}' for i in range(len(years))],
@@ -102,15 +82,7 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertEqual(result['Year'].to_list(), expected)
 
     def test_cross_chunk_dtype_drift_is_healed_by_forcing_string(self):
-        # A column not covered by schema_overrides can be inferred with a
-        # different uniform dtype in different chunks - here, with
-        # null_values=[] (so "NA" stays a literal string) and a tiny
-        # chunksize, one chunk's Year column is all-numeric (infers int64)
-        # while another holds the "NA" string (infers object/string).
-        # ParquetWriter would reject writing the second chunk against the
-        # first chunk's schema; convert_xz_to_parquet detects this before
-        # that happens and restarts the whole conversion with Year forced
-        # to 'string' from the first row, so it succeeds instead of raising.
+        # Year infers int64, then string
         years = [str(2000 + i % 20) for i in range(150)] + ['NA'] + ['2015'] * 10
         df = pl.DataFrame({
             'connectivity': [f'C{i}' for i in range(len(years))],
@@ -134,13 +106,6 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertEqual(list(Path(self._tmpdir.name).glob('drift.parquet*')), [out_path])
 
     def test_failed_conversion_leaves_no_file_at_output_path(self):
-        # Regression test: a conversion that OOM-killed partway through
-        # (real incident on the 3D bioactivity file of 2024.09.1) left a
-        # truncated, invalid file sitting at output_file - a hard kill
-        # skips all Python try/finally cleanup, so writing must happen
-        # under a different name, only renamed into place on success.
-        # A hard kill can't be simulated directly, so a write failure is
-        # forced deterministically instead, on the second chunk written.
         df = pl.DataFrame({
             'connectivity': [f'C{i}' for i in range(120)],
             'Year': [2000 + i % 20 for i in range(120)],
@@ -185,18 +150,6 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertEqual(result['label'].to_list(), ['NA', 'ok'])
 
     def test_legitimately_quoted_multiline_field_is_reconstructed_not_split(self):
-        # Regression test for a bad "fix" that shipped and was reverted:
-        # some Papyrus columns (InChI_AuxInfo, doc_id/citation fields)
-        # legitimately hold values with an embedded literal '"' and even a
-        # literal newline, properly RFC4180-quoted (doubled "" for a literal
-        # quote, wrapped in "..." to allow embedded newlines) by the
-        # exporter. A prior change disabled quote handling entirely,
-        # believing stray quotes were corrupting row counts - confirmed on
-        # the real Papyrus++ file of 2022.08.1 that this was backwards:
-        # disabling quoting corrupted a genuine multi-line record
-        # (BXNJHAXVSOCGBA_on_P68400_WT) into 3 garbage fragment rows
-        # instead of the correct single reconstructed row. Default quoting
-        # must stay enabled and must correctly reconstruct this pattern.
         text = (
             'connectivity\tvalue\n'
             'C1\tnormal\n'
@@ -215,11 +168,6 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertEqual(result['value'][1], 'multi\nline value with a literal " quote inside')
 
     def test_small_chunksize_matches_large_chunksize(self):
-        # Every row is read and written chunk-by-chunk regardless of
-        # chunksize - a small chunksize (forcing many chunks for this
-        # ~500-row file) must produce output identical to a large one
-        # (a single chunk). schema_overrides pins 'Year' to a nullable
-        # dtype so per-chunk inference can't disagree between chunks.
         n = 500
         df = pl.DataFrame({
             'connectivity': [f'C{i}' for i in range(n)],
@@ -291,13 +239,6 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertEqual(result['count'].to_list(), list(range(120)))
 
     def test_int_schema_column_with_genuine_fraction_does_not_crash(self):
-        # Regression test: a real Papyrus release has shipped a column
-        # documented as integer in data_types.json that actually holds
-        # fraction-valued data for that release. Handing pandas the strict
-        # nullable integer dtype directly for such a column crashes its C
-        # parser outright ("TypeError: cannot safely cast non-equivalent
-        # float64 to int64") the instant it reaches such a value - the
-        # column must instead come out as Float64, losslessly.
         df = pl.DataFrame({
             'connectivity': [f'C{i}' for i in range(120)],
             'score': [i + 0.5 for i in range(120)],
@@ -317,11 +258,6 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertEqual(result['score'].to_list(), [i + 0.5 for i in range(120)])
 
     def test_int_schema_fraction_appearing_in_a_later_chunk_is_healed(self):
-        # Same as above, but the fraction only appears well past the first
-        # chunk - by the time it's discovered, earlier chunks have already
-        # been written to the ParquetWriter with 'score' as Int64, so the
-        # whole conversion must restart with it forced to Float64 from the
-        # first row, exactly like the existing inferred-dtype drift healing.
         values = [float(i) for i in range(120)]
         values[100] = 100.5
         df = pl.DataFrame({
@@ -1025,12 +961,7 @@ class TestPapyrusVersion(unittest.TestCase):
         self.assertEqual(v.version_old_fmt, '05.4')
 
     def test_resolve_by_old_format_version_does_not_warn(self):
-        # Regression test: every old-format string maps to exactly one
-        # revision, so selecting it isn't resolving any real ambiguity -
-        # it used to warn "revision not provided" regardless, which fired
-        # on every call that resolves an already-downloaded old-format
-        # version (e.g. via get_downloaded_versions), not just on genuinely
-        # underspecified input.
+        # An old-format string maps to exactly one revision: no warning
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             IO.PapyrusVersion(version='05.4')
@@ -1121,11 +1052,7 @@ class TestPapyrusVersion(unittest.TestCase):
             IO.PapyrusVersion(version='2022.11.5')
 
     def test_double_digit_revision_compared_numerically_not_lexicographically(self):
-        # Regression test: revision.max() on the string 'revision' column
-        # used to pick the lexicographically greatest string ('9' > '10'),
-        # not the numerically greatest one. Simulate an alias that has
-        # reached a double-digit revision and check every code path that
-        # calls max()/comparisons on 'revision' resolves to '10', not '9'.
+        # Revisions must compare numerically ('10' > '9')
         original = IO.PapyrusVersion.aliases
         alias = original.iloc[0]['alias']
         extra = original.iloc[[0]].copy()
@@ -1268,13 +1195,7 @@ class TestProcessDataVersion(unittest.TestCase):
         self.assertFalse(IO.is_local_version_available('05.6', root_folder=self._tmpdir.name))
 
     def test_latest_falls_back_to_locally_downloaded_latest(self):
-        # Regression test: process_data_version('latest') used to construct
-        # PapyrusVersion(version='latest'), which resolves against the
-        # *globally* known aliases table regardless of what's downloaded -
-        # contradicting its own docstring's claim that 'latest' "resolves to
-        # the newest downloaded version." Requesting 'latest' used to raise
-        # ValueError whenever the globally newest release (05.7/2024.09.2)
-        # hadn't been downloaded yet, even though older versions were present.
+        # 'latest' must resolve against the downloaded versions
         self._write_downloaded_versions(['05.4', '05.5'])  # 05.7 is the true latest release
         with warnings.catch_warnings():
             warnings.simplefilter('ignore', FutureWarning)
@@ -1282,9 +1203,7 @@ class TestProcessDataVersion(unittest.TestCase):
         self.assertEqual(v.version_old_fmt, '05.5')
 
     def test_is_local_version_available_false_on_invalid_version(self):
-        # Regression-shaped test: an unresolvable version string must be
-        # reported as "not available" (False), not propagate the ValueError
-        # PapyrusVersion(...) raises while constructing it.
+        # An unresolvable version is reported as unavailable
         self.assertFalse(
             IO.is_local_version_available('not_a_real_version', root_folder=self._tmpdir.name),
         )
@@ -1378,12 +1297,7 @@ class TestGetNumRowsInFile(unittest.TestCase):
             )
 
     def test_root_folder_is_actually_used(self):
-        # Regression test: get_num_rows_in_file called
-        # papyrus_version_module(pv) without forwarding root_folder, whose
-        # own default (root_folder=None) triggers _set_root_folder(None),
-        # which *deletes* the PYSTOW_HOME env var this function had just set
-        # two lines earlier - so data_size.json was always read from the
-        # default pystow home, silently ignoring the caller's root_folder.
+        # get_num_rows_in_file must honour root_folder
         self._write_data_size({'papyrus_2D': 7})
         n = IO.get_num_rows_in_file(
             'bioactivities', is3D=False, version='05.4', plusplus=False,
