@@ -894,8 +894,8 @@ def download_papyrus(outdir: str | Path | None = None,
                     # Queue this file for conversion right away
                     if not keep_xz and parquet_path is not None:
                         if not metadata_loaded:
-                            # Dtypes come from this project's own data_types.json
-                            schemas = load_data_type_schemas(version=pv)
+                            # data_types.json is already extracted
+                            schemas = load_data_type_schemas(papyrus_version_root, version=pv)
                             size_file = papyrus_version_root.join(name='data_size.json')
                             if size_file.is_file():
                                 # data_size.json is always written as a JSON object.

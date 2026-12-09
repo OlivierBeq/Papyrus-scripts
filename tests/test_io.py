@@ -607,61 +607,119 @@ class TestDataTypeNameStringSchema(unittest.TestCase):
 
 
 class TestLoadDataTypeSchemas(unittest.TestCase):
-    """The schemas come from this project's own data_types.json."""
+    """The schemas patch the data_types.json a release ships."""
 
-    def test_reads_without_any_downloaded_file(self):
-        # The release's own data_types.json is not needed
-        with tempfile.TemporaryDirectory() as d:
-            pv = IO.PapyrusVersion(version='2022.04.2')
-            module = IO.papyrus_version_module(pv, root_folder=d)
-            schemas = IO.load_data_type_schemas(module)
+    #: A release's data_types.json, with a truncated and a mistyped key
+    SHIPPED = {
+        'mold2':      {'connectivity': 'float', 'D001': 'int', 'D002': 'float'},
+        'mordred_2D': {'ABC': 'float', 'nAcid': 'int', 'TopoPSA(NO': 'float'},
+        'mordred_3D': {'InChIKey': 'object', 'ABC': 'int'},
+    }
+
+    def setUp(self):
+        self._old_pystow_home = os.environ.get('PYSTOW_HOME')
+        self._tmpdir = tempfile.TemporaryDirectory()
+        IO._set_root_folder(self._tmpdir.name)
+        IO._RELEASE_TYPES_CACHE.clear()
+
+    def tearDown(self):
+        IO._RELEASE_TYPES_CACHE.clear()
+        self._tmpdir.cleanup()
+        if self._old_pystow_home is None:
+            os.environ.pop('PYSTOW_HOME', None)
+        else:
+            os.environ['PYSTOW_HOME'] = self._old_pystow_home
+
+    def _module(self, version='2022.04.2', shipped=None):
+        """Return a version module with *shipped* as its data_types.json."""
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            pv = IO.PapyrusVersion(version=version)
+        module = IO.papyrus_version_module(pv, root_folder=self._tmpdir.name)
+        if shipped is not None:
+            (Path(module.base) / 'data_types.json').write_text(
+                json.dumps(shipped), encoding='utf-8',
+            )
+        return module
+
+    def test_listed_sections_need_no_downloaded_file(self):
+        # papyrus and proteins are fully listed by this project
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            schemas = IO.load_data_type_schemas(self._module())
         self.assertEqual(schemas['papyrus']['pchembl_value_Mean'], pl.Float64)
         self.assertEqual(schemas['papyrus']['Activity_ID'], pl.Utf8)
+        self.assertEqual(schemas['proteins']['Length'], pl.Int32)
 
-    def test_version_argument_takes_precedence_over_module(self):
-        schemas = IO.load_data_type_schemas(version='2024.09.2')
-        self.assertEqual(schemas['papyrus']['Activity_ID'], pl.Utf8)
-
-    def test_accepts_a_papyrusversion_object(self):
-        # As passed by download_papyrus
-        with warnings.catch_warnings():
-            warnings.simplefilter('error', RuntimeWarning)  # no "unknown release"
-            schemas = IO.load_data_type_schemas(version=IO.PapyrusVersion(version='2022.11.4'))
-        self.assertEqual(schemas['mordred_2D']['ATS0Z'], pl.Float64)
-
-    def test_old_format_version_key_resolves_too(self):
-        # '05.6' is the old name of 2022.11.4
+    def test_descriptor_dtypes_come_from_the_release(self):
+        # Many mordred and mold2 columns change dtype between releases.
         with warnings.catch_warnings():
             warnings.simplefilter('error', RuntimeWarning)
-            schemas = IO.load_data_type_schemas(version='05.6')
-        self.assertEqual(schemas['mordred_2D']['ATS0Z'], pl.Float64)
+            s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
+        self.assertEqual(s['mold2']['D001'], pl.Int64)
+        self.assertEqual(s['mold2']['D002'], pl.Float64)
+        self.assertEqual(s['mordred_2D']['nAcid'], pl.Int64)
+        self.assertEqual(s['mordred_3D']['ABC'], pl.Int64)
 
-    def test_resolves_dtypes_that_differ_between_releases(self):
-        # Many mordred and mold2 columns change dtype between releases.
-        self.assertEqual(IO.load_data_type_schemas(version='2022.11.3')['mordred_2D']['ATS0Z'], pl.Int64)
-        self.assertEqual(IO.load_data_type_schemas(version='2022.11.4')['mordred_2D']['ATS0Z'], pl.Float64)
-        self.assertEqual(IO.load_data_type_schemas(version='2022.08.3')['mold2']['D159'], pl.Float64)
-        self.assertEqual(IO.load_data_type_schemas(version='2024.09.2')['mold2']['D159'], pl.Int64)
+    def test_this_project_overrides_the_release(self):
+        # SHIPPED types mold2's join key 'float'; it is text.
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
+        self.assertEqual(s['mold2']['connectivity'], pl.Utf8)
 
-    def test_fills_gaps_the_released_schemas_leave(self):
-        # Columns no release types
-        s = IO.load_data_type_schemas(version='2022.08.3')
-        self.assertEqual(s['CDDD']['connectivity'], pl.Utf8)      # absent from the shipped CDDD section
-        self.assertEqual(s['E3FP']['InChIKey'], pl.Utf8)
-        self.assertEqual(s['unirep']['target_id'], pl.Utf8)       # shipped section keys it TARGET_NAME
+    def test_truncated_mordred_key_is_dropped(self):
         # 'TopoPSA(NO)' is shipped truncated as 'TopoPSA(NO'
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
         self.assertNotIn('TopoPSA(NO', s['mordred_2D'])
         self.assertEqual(IO.data_type_section_default('mordred_2D'), pl.Float64)
 
+    def test_missing_release_file_warns_and_leaves_the_default(self):
+        with self.assertWarns(RuntimeWarning):
+            s = IO.load_data_type_schemas(self._module())
+        self.assertEqual(s['mordred_2D'], {})
+        self.assertEqual(IO.data_type_section_default('mordred_2D'), pl.Float64)
+
+    def test_version_argument_locates_the_release_folder(self):
+        self._module(version='2022.04.2', shipped=self.SHIPPED)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            s = IO.load_data_type_schemas(version='2022.04.2')
+        self.assertEqual(s['mold2']['D001'], pl.Int64)
+
+    def test_accepts_a_papyrusversion_object(self):
+        # As passed by download_papyrus
+        self._module(version='2022.11.4', shipped=self.SHIPPED)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            pv = IO.PapyrusVersion(version='2022.11.4')
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            s = IO.load_data_type_schemas(version=pv)
+        self.assertEqual(s['mordred_2D']['ABC'], pl.Float64)
+
+    def test_old_format_version_key_resolves_too(self):
+        # '05.6' is the old name of 2022.11.4
+        self._module(version='05.6', shipped=self.SHIPPED)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            s = IO.load_data_type_schemas(version='05.6')
+        self.assertEqual(s['mold2']['D001'], pl.Int64)
+
+    def test_fills_gaps_the_released_schemas_leave(self):
+        # Columns no release types
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
+        self.assertEqual(s['CDDD']['connectivity'], pl.Utf8)      # absent from the shipped CDDD section
+        self.assertEqual(s['E3FP']['InChIKey'], pl.Utf8)
+        self.assertEqual(s['unirep']['target_id'], pl.Utf8)       # shipped section keys it TARGET_NAME
+
     def test_proteins_section_is_complete_though_never_shipped(self):
-        s = IO.load_data_type_schemas(version='2024.09.2')['proteins']
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))['proteins']
         self.assertEqual(s['target_id'], pl.Utf8)
         self.assertEqual(s['Length'], pl.Int32)
         self.assertEqual(s['Sequence'], pl.Utf8)
 
     def test_narrow_sections_are_enumerated_in_full(self):
         # reader.py passes 'papyrus' to the Polars scan, so it must be complete
-        s = IO.load_data_type_schemas(version='2024.09.2')
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
         self.assertEqual(len(s['papyrus']), 32)
         for col in ('TID', 'doc_id', 'Year', 'all_doc_ids', 'all_years'):
             self.assertIn(col, s['papyrus'])
@@ -669,7 +727,7 @@ class TestLoadDataTypeSchemas(unittest.TestCase):
 
     def test_wide_sections_collapse_to_a_section_default(self):
         # A section whose columns share one dtype lists only its exceptions.
-        s = IO.load_data_type_schemas(version='2024.09.2')
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
         self.assertEqual(list(s['ECFP6']), ['connectivity'])
         self.assertEqual(list(s['prodec']), ['target_id'])
         self.assertEqual(IO.data_type_section_default('ECFP6'), pl.UInt8)
@@ -679,13 +737,17 @@ class TestLoadDataTypeSchemas(unittest.TestCase):
         # Papyrus declares all 2048 bits as 'int', but they are 0 or 1.
         self.assertEqual(IO.data_type_section_default('E3FP'), pl.UInt8)
 
-    def test_unknown_release_warns_and_falls_back_to_defaults(self):
+    def test_unknown_release_warns(self):
         with self.assertWarns(RuntimeWarning):
             schemas = IO.load_data_type_schemas(version='2099.01.1')
         self.assertEqual(schemas['papyrus']['Activity_ID'], pl.Utf8)
 
     def test_section_default_is_none_for_unknown_section(self):
         self.assertIsNone(IO.data_type_section_default('not_a_section'))
+
+    def test_the_repo_file_stays_a_patch(self):
+        # It corrects the released schemas, not restates them.
+        self.assertLess(IO._DATA_TYPES_FILE.stat().st_size, 20 * 1024)
 
 
 class TestTypeEncoderDecoder(unittest.TestCase):

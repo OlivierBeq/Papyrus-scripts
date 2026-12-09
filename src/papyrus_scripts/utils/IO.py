@@ -287,11 +287,23 @@ def to_polars_schema(dtypes: dict) -> dict:
     return {col: to_polars_dtype(t) for col, t in dtypes.items()}
 
 
-#: This project's own release-aware column dtypes
+#: Column dtypes correcting those shipped with releases
 _DATA_TYPES_FILE = Path(__file__).parent / 'data_types.json'
 
 #: Parsed _DATA_TYPES_FILE
 _DATA_TYPES_CACHE: dict | None = None
+
+#: Parsed data_types.json of releases, by path
+_RELEASE_TYPES_CACHE: dict[Path, dict] = {}
+
+
+def _data_types_doc() -> dict:
+    """Return the parsed _DATA_TYPES_FILE."""
+    global _DATA_TYPES_CACHE
+    if _DATA_TYPES_CACHE is None:
+        with open(_DATA_TYPES_FILE, encoding='utf-8') as fh:
+            _DATA_TYPES_CACHE = json.load(fh)
+    return _DATA_TYPES_CACHE
 
 
 def _release_key(
@@ -307,6 +319,35 @@ def _release_key(
     return None
 
 
+def _release_types_path(
+        source_module: pystow.Module | None,
+        version: str | PapyrusVersion | None,
+) -> Path | None:
+    """Return the path of a release's own data_types.json, or None."""
+    if source_module is not None:
+        return Path(source_module.base) / 'data_types.json'
+    release = _release_key(None, version)
+    if release is None:
+        return None
+    # Do not create the data directory
+    return pystow.join('papyrus', release, name='data_types.json', ensure_exists=False)
+
+
+def _load_release_types(path: Path | None) -> dict | None:
+    """Return a release's own data_types.json, or None if unreadable."""
+    if path is None:
+        return None
+    if path not in _RELEASE_TYPES_CACHE:
+        try:
+            with open(path, encoding='utf-8') as fh:
+                loaded = json.load(fh)
+        except (OSError, ValueError):
+            # Not cached: the file may appear later
+            return None
+        _RELEASE_TYPES_CACHE[path] = loaded if isinstance(loaded, dict) else {}
+    return _RELEASE_TYPES_CACHE[path]
+
+
 def load_data_type_schemas(
         source_module: pystow.Module | None = None,
         version: str | PapyrusVersion | None = None,
@@ -316,35 +357,46 @@ def load_data_type_schemas(
     :param source_module: pystow module of the release
     :param version: the release, if not *source_module*'s
     """
-    global _DATA_TYPES_CACHE
-    if _DATA_TYPES_CACHE is None:
-        with open(_DATA_TYPES_FILE, encoding='utf-8') as fh:
-            _DATA_TYPES_CACHE = json.load(fh)
+    doc = _data_types_doc()
     release = _release_key(source_module, version)
-    if release is not None and release not in _DATA_TYPES_CACHE.get('releases', []):
+    if release is not None and release not in doc.get('releases', []):
         warnings.warn(
-            f"No per-release column dtypes recorded for Papyrus version '{release}'; "
-            f'falling back to the dtype each column takes in most releases. Upgrade '
+            f"No dtype corrections audited for Papyrus version '{release}'; the ones "
+            f'recorded for the known releases are applied to it unchanged. Upgrade '
             f'papyrus-scripts if this version is newer than the installed release index.',
             RuntimeWarning,
             stacklevel=2,
         )
-        release = None
+
+    sections = doc['sections']
+    released: dict = {}
+    if any(spec.get('from_release') for spec in sections.values()):
+        path = _release_types_path(source_module, version)
+        loaded = _load_release_types(path)
+        if loaded is None and path is not None:
+            warnings.warn(
+                'Papyrus publishes the per-column dtypes of its descriptor files in '
+                "the release's own data_types.json, which is not in the data folder; "
+                'mold2 and mordred columns fall back to Float64. Download the release '
+                'again to restore the dtypes it was published with.',
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        released = loaded or {}
 
     schemas: dict[str, dict] = {}
-    for section, spec in _DATA_TYPES_CACHE['sections'].items():
-        columns = {}
-        for col, entry in spec['columns'].items():
-            if isinstance(entry, str):
-                name = entry
-            else:
-                name = entry['default']
-                if release is not None:
-                    for dtype, releases in entry['by_release'].items():
-                        if release in releases:
-                            name = dtype
-                            break
-            columns[col] = to_polars_dtype(name)
+    for section, spec in sections.items():
+        columns: dict[str, Any] = {}
+        if spec.get('from_release'):
+            shipped = released.get(section)
+            if isinstance(shipped, dict):
+                drop  = set(spec.get('drop', ()))
+                remap = spec.get('remap', {})
+                for col, name in shipped.items():
+                    if col not in drop:
+                        columns[col] = to_polars_dtype(remap.get(name, name))
+        for name, cols in spec.get('columns', {}).items():
+            columns.update(dict.fromkeys(cols, to_polars_dtype(name)))
         schemas[section] = columns
     return schemas
 
@@ -354,10 +406,7 @@ def data_type_section_default(section: str) -> type[pl.DataType] | None:
 
     :param section: data_types.json section name
     """
-    global _DATA_TYPES_CACHE
-    if _DATA_TYPES_CACHE is None:
-        load_data_type_schemas()
-    spec = cast(dict, _DATA_TYPES_CACHE)['sections'].get(section)
+    spec = _data_types_doc()['sections'].get(section)
     if spec is None or 'default' not in spec:
         return None
     return to_polars_dtype(spec['default'])
