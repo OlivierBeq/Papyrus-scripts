@@ -780,7 +780,8 @@ def get_downloaded_versions(root_folder: str | Path | None = None) -> list[Papyr
         (default: pystow's home directory)
     """
     _set_root_folder(root_folder)
-    version_json = pystow.join('papyrus', name='versions.json')
+    # Do not create the data directory
+    version_json = pystow.join('papyrus', name='versions.json', ensure_exists=False)
     # versions.json is always written as a JSON array (see _update_versions_json).
     raw_versions = cast(list, read_jsonfile(version_json))
     if not raw_versions:

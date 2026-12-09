@@ -1303,6 +1303,13 @@ class TestProcessDataVersion(unittest.TestCase):
         IO._set_root_folder(None)
         self.assertNotIn('PYSTOW_HOME', os.environ)
 
+    def test_get_downloaded_versions_creates_no_directories(self):
+        # A read-only query must not create the data directory
+        empty = tempfile.TemporaryDirectory()
+        self.addCleanup(empty.cleanup)
+        self.assertEqual(IO.get_downloaded_versions(root_folder=empty.name), [])
+        self.assertEqual(list(Path(empty.name).iterdir()), [])
+
 
 class TestOnlineVersions(unittest.TestCase):
 
