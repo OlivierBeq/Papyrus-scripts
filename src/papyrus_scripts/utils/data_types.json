@@ -1,6 +1,6 @@
 {
  "format": 2,
- "_comment": "Column dtypes of Papyrus files, patching each release's data_types.json. 'from_release' sections reuse the release's columns; 'columns' maps dtypes to columns; others take 'default'.",
+ "_comment": "Column dtypes of Papyrus files, patching each release's data_types.json. 'from_release' sections reuse the release's columns; 'columns' maps dtypes to columns; others take 'default'; 'dictionary' columns are dictionary-encoded in Parquet.",
  "releases": [
   "05.4",
   "05.5",
@@ -1289,7 +1289,34 @@
      "Year",
      "pchembl_value_N"
     ]
-   }
+   },
+   "dictionary": [
+    "AID",
+    "Activity_class",
+    "Protein_Type",
+    "Quality",
+    "TID",
+    "Year",
+    "accession",
+    "all_doc_ids",
+    "all_years",
+    "doc_id",
+    "pchembl_value",
+    "pchembl_value_MAD",
+    "pchembl_value_Mean",
+    "pchembl_value_Median",
+    "pchembl_value_N",
+    "pchembl_value_SEM",
+    "pchembl_value_StdDev",
+    "relation",
+    "source",
+    "target_id",
+    "type_EC50",
+    "type_IC50",
+    "type_KD",
+    "type_Ki",
+    "type_other"
+   ]
   },
   "prodec": {
    "default": "float",

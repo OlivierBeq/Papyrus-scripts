@@ -55,6 +55,38 @@ class TestSizeForFtype(unittest.TestCase):
         self.assertIsNone(download._size_for_ftype({}, '3D_papyrus'))
 
 
+class TestDictionaryColumns(unittest.TestCase):
+
+    def test_combined_sets_add_the_structure_columns(self):
+        for ftype in ('2D_papyrus', '3D_papyrus'):
+            columns = download._dictionary_columns(ftype, 'papyrus')
+            self.assertIn('SMILES', columns)
+            self.assertIn('InChIKey', columns)
+            self.assertIn('Quality', columns)  # still the section's own
+
+    def test_papyrus_plus_plus_keeps_the_section_list_alone(self):
+        columns = download._dictionary_columns('papyrus++', 'papyrus')
+        self.assertIn('Quality', columns)
+        # Structures barely repeat in Papyrus++
+        self.assertNotIn('SMILES', columns)
+
+    def test_no_column_is_listed_twice(self):
+        columns = download._dictionary_columns('2D_papyrus', 'papyrus')
+        self.assertEqual(len(columns), len(set(columns)))
+
+    def test_sections_without_a_list_return_none(self):
+        self.assertIsNone(download._dictionary_columns('2D_mold2', 'mold2'))
+        self.assertIsNone(download._dictionary_columns('proteins', 'proteins'))
+
+    def test_unknown_file_type_returns_none(self):
+        self.assertIsNone(download._dictionary_columns('not_a_ftype', None))
+
+    def test_every_file_type_with_extras_maps_to_the_papyrus_section(self):
+        # Another section would silently drop them
+        for ftype in download._EXTRA_DICTIONARY_BY_FTYPE:
+            self.assertEqual(download._SCHEMA_KEY_BY_FTYPE[ftype], 'papyrus')
+
+
 class TestPrintBanner(unittest.TestCase):
     """Unit tests for download._print_banner, the boxed emoji-tagged notice
     used for the download banners (old-format-data notice, Papyrus++
@@ -508,6 +540,20 @@ class TestDownloadPapyrusQueuesConversionsAsItGoes(unittest.TestCase):
         )
         self.assertEqual(
             tasks['2022.04.2++_combined_set_without_stereochemistry.tsv.xz']['total_rows'], 42,
+        )
+
+    def test_queued_tasks_carry_the_dictionary_columns_of_their_file_type(self):
+        download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
+
+        task_queue = self._queues_created[0]
+        tasks = {t['fpath'].name: t for t in task_queue.items if t is not download._CONVERSION_DONE}
+        shared = tasks['2022.04.2++_combined_set_without_stereochemistry.tsv.xz']['dictionary_columns']
+        self.assertIn('Quality', shared)
+        # Structures barely repeat in Papyrus++
+        self.assertNotIn('SMILES', shared)
+        # No dictionary list: the conversion decides
+        self.assertIsNone(
+            tasks['2022.04.2_combined_set_protein_targets.tsv.xz']['dictionary_columns'],
         )
 
     def test_queued_tasks_use_the_short_ftype_as_progress_bar_label(self):
@@ -1309,6 +1355,7 @@ class TestConvertWorker(unittest.TestCase):
             'schema_overrides': None,
             'default_dtype': None,
             'null_values': None,
+            'dictionary_columns': None,
             'total_rows': None,
             'desc': f'Converting {name}',
         }
@@ -1322,6 +1369,7 @@ class TestConvertWorker(unittest.TestCase):
             'schema_overrides': None,
             'default_dtype': None,
             'null_values': None,
+            'dictionary_columns': None,
             'total_rows': None,
             'desc': f'Converting {name}',
         }
@@ -1469,6 +1517,7 @@ class TestDownloadPapyrusConvertWorkerIntegration(unittest.TestCase):
         task_queue.put({
             'fpath': fpath, 'parquet_path': parquet_path,
             'schema_overrides': None, 'default_dtype': None, 'null_values': None,
+            'dictionary_columns': None,
             'total_rows': 2, 'desc': 'Converting real.tsv.xz',
         })
         task_queue.put(download._CONVERSION_DONE)

@@ -425,6 +425,22 @@ class TestConvertXzToParquetDispatch(unittest.TestCase):
             )
         self.assertEqual(wide.calls[0]['statistics'], 'none')
 
+    def test_dictionary_columns_are_forwarded(self):
+        stub = _StubXzToParquet()
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t',
+                dictionary_columns=['connectivity'],
+            )
+        self.assertEqual(stub.calls[0]['dictionary_encoding'], ['connectivity'])
+
+    def test_without_a_list_the_conversion_chooses_its_own_encodings(self):
+        stub = _StubXzToParquet()
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(self.xz_path, self.out_path, separator='\t')
+        # Absent rather than None, which xz_to_parquet rejects
+        self.assertNotIn('dictionary_encoding', stub.calls[0])
+
     def test_on_progress_receives_deltas_not_running_totals(self):
         stub = _StubXzToParquet(row_totals=(100, 250, 250, 400))
         seen = []
@@ -766,6 +782,32 @@ class TestLoadDataTypeSchemas(unittest.TestCase):
 
     def test_section_default_is_none_for_unknown_section(self):
         self.assertIsNone(IO.data_type_section_default('not_a_section'))
+
+    def test_papyrus_names_the_columns_worth_a_dictionary(self):
+        columns = IO.data_type_section_dictionary('papyrus')
+        self.assertIsNotNone(columns)
+        # Few distinct values
+        for col in ('Quality', 'relation', 'Year', 'source'):
+            self.assertIn(col, columns)
+        # Nearly unique per row
+        self.assertNotIn('Activity_ID', columns)
+        # Structures are added per file type
+        self.assertNotIn('SMILES', columns)
+
+    def test_sections_without_a_measured_list_choose_per_column(self):
+        for section in ('mordred_2D', 'CDDD', 'unirep', 'not_a_section'):
+            self.assertIsNone(IO.data_type_section_dictionary(section))
+
+    def test_dictionary_columns_are_a_copy(self):
+        first = IO.data_type_section_dictionary('papyrus')
+        first.append('mutated')
+        self.assertNotIn('mutated', IO.data_type_section_dictionary('papyrus'))
+
+    def test_every_dictionary_column_is_a_papyrus_column(self):
+        # A typo would silently lose the encoding
+        schema = IO.load_data_type_schemas()['papyrus']
+        for col in IO.data_type_section_dictionary('papyrus'):
+            self.assertIn(col, schema)
 
     def test_the_repo_file_stays_a_patch(self):
         # It corrects the released schemas, not restates them.

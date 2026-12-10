@@ -22,10 +22,11 @@ from .utils.IO import (
     assert_sha256sum,
     convert_sd_to_parquet,
     convert_xz_to_parquet,
+    data_type_section_default,
+    data_type_section_dictionary,
     enough_disk_space,
     get_disk_space,
     get_papyrus_links,
-    data_type_section_default,
     load_data_type_schemas,
     new_session,
     notebook_safe_ncols,
@@ -59,6 +60,21 @@ _SCHEMA_KEY_BY_FTYPE = {
 
 #: File types whose empty strings are not nulls
 _NULL_VALUES_BY_FTYPE: dict[str, list] = {'proteins': []}
+
+#: Extra columns to dictionary-encode per file type
+_EXTRA_DICTIONARY_BY_FTYPE: dict[str, list[str]] = {
+    ftype: ['CID', 'SMILES', 'connectivity', 'InChIKey', 'InChI', 'InChI_AuxInfo']
+    for ftype in ('2D_papyrus', '3D_papyrus')
+}
+
+
+def _dictionary_columns(ftype: str, schema_key: str | None) -> list[str] | None:
+    """Return the columns to dictionary-encode for *ftype*, or None."""
+    shared = data_type_section_dictionary(schema_key) if schema_key else None
+    extra = _EXTRA_DICTIONARY_BY_FTYPE.get(ftype)
+    if not shared:
+        return list(extra) if extra else None
+    return shared + [c for c in extra if c not in shared] if extra else shared
 
 #: Map of row-count keys in data_size.json
 _SIZE_KEY_BY_FTYPE = {
@@ -432,6 +448,7 @@ def _convert_worker(
                         schema_overrides=task['schema_overrides'],
                         default_dtype=task['default_dtype'],
                         null_values=task['null_values'],
+                        dictionary_columns=task['dictionary_columns'],
                         on_progress=on_progress,
                         on_reset=(
                             (lambda: progress_queue.put((_PROGRESS_RESET,)))
@@ -922,6 +939,7 @@ def download_papyrus(outdir: str | Path | None = None,
                             'default_dtype': data_type_section_default(schema_key)
                                              if schema_key else None,
                             'null_values': _NULL_VALUES_BY_FTYPE.get(ftype),
+                            'dictionary_columns': _dictionary_columns(ftype, schema_key),
                             'total_rows': _size_for_ftype(sizes, ftype, dhash),
                             # ftype, as filenames overflow the bar width
                             'desc': f'Converting {ftype}',

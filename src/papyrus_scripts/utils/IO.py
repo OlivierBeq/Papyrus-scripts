@@ -17,7 +17,7 @@ import shutil
 import uuid
 import warnings
 from collections import namedtuple
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -410,6 +410,18 @@ def data_type_section_default(section: str) -> type[pl.DataType] | None:
     if spec is None or 'default' not in spec:
         return None
     return to_polars_dtype(spec['default'])
+
+
+def data_type_section_dictionary(section: str) -> list[str] | None:
+    """Return *section*'s columns to dictionary-encode, or None.
+
+    :param section: data_types.json section name
+    """
+    spec = _data_types_doc()['sections'].get(section)
+    if spec is None:
+        return None
+    columns = spec.get('dictionary')
+    return list(columns) if columns else None
 
 
 def enough_disk_space(destination: str | Path, required: int, margin: float = 0.10) -> bool:
@@ -1129,6 +1141,7 @@ def convert_xz_to_parquet(
         schema_overrides: dict | None = None,
         null_values: list | str | None = None,
         default_dtype: Any = None,
+        dictionary_columns: Sequence[str] | None = None,
         progress: bool = False,
         chunksize: int = 250_000,
         desc: str | None = None,
@@ -1148,6 +1161,7 @@ def convert_xz_to_parquet(
     :param separator: field separator
     :param schema_overrides: {column: polars_dtype}
     :param default_dtype: dtype of columns absent from *schema_overrides*
+    :param dictionary_columns: columns to dictionary-encode
     :param null_values: values to treat as null (default: ['', 'NA'])
     :param progress: display a progress bar while converting
     :param chunksize: rows per chunk (pandas fallback only)
@@ -1213,6 +1227,9 @@ def convert_xz_to_parquet(
                 if schema_overrides and len(schema_overrides) <= _STATISTICS_COLUMN_LIMIT
                 else 'none'
             ),
+            # Otherwise xz_to_parquet decides
+            **({'dictionary_encoding': list(dictionary_columns)}
+               if dictionary_columns else {}),
             progress=_on_tick,
             progress_interval=0.5,
         )
