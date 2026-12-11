@@ -217,10 +217,11 @@ def equalize_cell_size_in_column(
     return result if is_series_in else result.to_list()
 
 
+# Not 'relation': it holds distinct qualifiers, not one per measurement
 _COLS_TO_SPLIT = [
     'source', 'CID', 'AID',
     'type_IC50', 'type_EC50', 'type_KD', 'type_Ki', 'type_other',
-    'relation', 'pchembl_value',
+    'pchembl_value',
 ]
 
 _LISTVALS_COLS = [

@@ -80,6 +80,26 @@ def make_collapsed_column_bioactivity_df():
     })
 
 
+def make_relation_set_bioactivity_df():
+    """'relation' holds 2 distinct qualifiers for 3 measurements."""
+    return pl.DataFrame({
+        'Activity_ID': ['FSDAUVLAUAMZLQ_on_P31645_WT'],
+        'Quality': ['High'],
+        'source': ['ChEMBL30'],
+        'CID': ['CHEMBL4093756'],
+        'AID': ['CHEMBL4011348;CHEMBL4011359;CHEMBL4011358'],
+        'type_IC50': ['1;0;0'],
+        'type_EC50': ['0'],
+        'type_KD': ['0'],
+        'type_Ki': ['0;1;1'],
+        'type_other': ['0'],
+        'relation': ['<;>'],
+        'pchembl_value': ['  8.000;  5.000;  5.000'],
+        'Activity_class': [None],
+        'target_id': ['P31645_WT'],
+    })
+
+
 class TestKeepQuality(unittest.TestCase):
 
     def setUp(self):
@@ -239,6 +259,17 @@ class TestKeepType(unittest.TestCase):
         row = result.to_dicts()[0]
         self.assertEqual(row['relation'], '=')
         self.assertEqual(sorted(row['CID'].split(';')), ['2', '3'])
+
+    def test_relation_set_is_carried_through_unsplit(self):
+        for df in (make_relation_set_bioactivity_df(), make_relation_set_bioactivity_df().lazy()):
+            result = pp.keep_type(df, 'ic50')
+            if isinstance(result, pl.LazyFrame):
+                result = result.collect()
+            self.assertEqual(result.height, 1)
+            row = result.to_dicts()[0]
+            self.assertEqual(row['relation'], '<;>')
+            self.assertEqual(row['AID'], 'CHEMBL4011348')
+            self.assertEqual(row['pchembl_value'].strip(), '8.000')
 
 
 class TestKeepAccession(unittest.TestCase):
