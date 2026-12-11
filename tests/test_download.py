@@ -8,6 +8,7 @@ No real Papyrus data or network access is needed.
 """
 
 import io
+import lzma
 import os
 import queue
 import tempfile
@@ -21,9 +22,27 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import polars as pl
 import requests
 
 from src.papyrus_scripts import download
+
+_CPU_COUNT_PATCH = None
+
+#: Unpatched usable_cpu_count
+_REAL_USABLE_CPU_COUNT = download.usable_cpu_count
+
+
+def setUpModule():
+    """Pin the core count so the converter process is used."""
+    global _CPU_COUNT_PATCH
+    _CPU_COUNT_PATCH = patch('src.papyrus_scripts.download.usable_cpu_count', return_value=2)
+    _CPU_COUNT_PATCH.start()
+
+
+def tearDownModule():
+    if _CPU_COUNT_PATCH is not None:
+        _CPU_COUNT_PATCH.stop()
 
 
 def make_version(key):
@@ -2772,6 +2791,200 @@ class TestDownloadPapyrusProgressResetMessage(unittest.TestCase):
         # again (then climbs back up from the post-reset CHUNK), not a
         # count that kept accumulating from before the restart.
         self.assertTrue(any('(0/10 rows)' in d for d in descriptions), descriptions)
+
+
+class TestUsableCpuCount(unittest.TestCase):
+    """CPUs this process may run on."""
+
+    def test_is_at_least_one(self):
+        self.assertGreaterEqual(_REAL_USABLE_CPU_COUNT(), 1)
+
+    def test_prefers_scheduler_affinity_over_the_machine_count(self):
+        # e.g. containers or taskset restrict the usable CPUs
+        with (
+            patch('src.papyrus_scripts.download.os.sched_getaffinity',
+                  create=True, return_value={3}),
+            patch('src.papyrus_scripts.download.os.cpu_count', return_value=64),
+        ):
+            self.assertEqual(_REAL_USABLE_CPU_COUNT(), 1)
+
+    def test_falls_back_to_cpu_count_where_affinity_is_unavailable(self):
+        # sched_getaffinity is Linux-only
+        with (
+            patch('src.papyrus_scripts.download.os.sched_getaffinity',
+                  create=True, side_effect=AttributeError),
+            patch('src.papyrus_scripts.download.os.cpu_count', return_value=8),
+        ):
+            self.assertEqual(_REAL_USABLE_CPU_COUNT(), 8)
+
+    def test_never_returns_zero_or_none(self):
+        with (
+            patch('src.papyrus_scripts.download.os.sched_getaffinity',
+                  create=True, side_effect=OSError),
+            patch('src.papyrus_scripts.download.os.cpu_count', return_value=None),
+        ):
+            self.assertEqual(_REAL_USABLE_CPU_COUNT(), 1)
+
+
+class TestConverterStartup(unittest.TestCase):
+    """A converter process needs more than one CPU."""
+
+    def test_second_core_starts_the_process(self):
+        with (
+            patch('src.papyrus_scripts.download.usable_cpu_count', return_value=4),
+            patch('src.papyrus_scripts.download.mp.Queue', side_effect=lambda *a, **k: _FakeQueue()),
+            patch('src.papyrus_scripts.download.mp.Process', side_effect=_FakeProcess) as proc,
+        ):
+            process, task_queue, error_queue, progress_queue = download._start_converter(progress=False)
+        self.assertIsNotNone(process)
+        proc.assert_called_once()
+        for q in (task_queue, error_queue, progress_queue):
+            self.assertIsNotNone(q)
+
+    def test_single_core_starts_no_process(self):
+        def fail_if_called(*args, **kwargs):
+            raise AssertionError('no process may be started on a single core')
+
+        with (
+            patch('src.papyrus_scripts.download.usable_cpu_count', return_value=1),
+            patch('src.papyrus_scripts.download.mp.Process', side_effect=fail_if_called),
+            patch('src.papyrus_scripts.download.mp.Queue', side_effect=fail_if_called),
+        ):
+            process, task_queue, error_queue, progress_queue = download._start_converter(progress=False)
+        self.assertIsNone(process)
+        self.assertIsNone(task_queue)
+        self.assertIsNone(error_queue)
+        # An in-process queue stands in
+        self.assertIsInstance(progress_queue, queue.Queue)
+        progress_queue.put('x')
+        self.assertEqual(progress_queue.get_nowait(), 'x')
+
+    def test_unstartable_process_falls_back_instead_of_failing(self):
+        # Convert inline rather than fail the download
+        for failure in (OSError('no /dev/shm'), PermissionError, RuntimeError, ImportError):
+            with self.subTest(failure=failure):
+                with (
+                    patch('src.papyrus_scripts.download.usable_cpu_count', return_value=8),
+                    patch('src.papyrus_scripts.download.mp.Queue',
+                          side_effect=lambda *a, **k: _FakeQueue()),
+                    patch('src.papyrus_scripts.download.mp.Process', side_effect=failure),
+                ):
+                    process, task_queue, _error_queue, progress_queue = (
+                        download._start_converter(progress=False))
+                self.assertIsNone(process)
+                self.assertIsNone(task_queue)
+                self.assertIsInstance(progress_queue, queue.Queue)
+
+
+class TestSingleCoreConvertsInline(unittest.TestCase):
+    """With one core, files are converted inline."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self._old_pystow_home = os.environ.get('PYSTOW_HOME')
+        self.addCleanup(self._restore_pystow_home)
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, 'w') as zh:
+            zh.writestr('data_types.json', '{}')
+            zh.writestr('data_size.json', '{"papyrus_proteins": 2}')
+        zip_bytes = zip_buf.getvalue()
+        # Real LZMA-compressed TSV: this conversion is not mocked.
+        self.proteins_xz = lzma.compress(
+            b'target_id\tUniProtID\tLength\nP1_WT\tP1_HUMAN\t100\nP2_WT\tP2_HUMAN\t\n')
+
+        self.content_by_url = {
+            'https://example.org/requirements': zip_bytes,
+            'https://example.org/proteins': self.proteins_xz,
+        }
+        self.files = {
+            '2022.04.2': {
+                'requirements': {'name': '2022.04.2_additional_files.zip',
+                                 'url': 'https://example.org/requirements',
+                                 'size': len(zip_bytes), 'sha256': 'x'},
+                'proteins': {'name': '2022.04.2_combined_set_protein_targets.tsv.xz',
+                             'url': 'https://example.org/proteins',
+                             'size': len(self.proteins_xz), 'sha256': 'x'},
+            },
+        }
+        fake_session = MagicMock()
+        fake_session.get.side_effect = lambda url, **kw: _FakeResponse(self.content_by_url[url])
+
+        def no_process(*args, **kwargs):
+            raise AssertionError('no converter process may be started on a single core')
+
+        patches = [
+            patch('src.papyrus_scripts.download.get_papyrus_links', return_value=self.files),
+            patch('src.papyrus_scripts.download.new_session', return_value=fake_session),
+            patch('src.papyrus_scripts.download.assert_sha256sum', return_value=True),
+            # Avoid the low-disk-space prompt
+            patch('src.papyrus_scripts.download.enough_disk_space', return_value=True),
+            patch('src.papyrus_scripts.download.usable_cpu_count', return_value=1),
+            patch('src.papyrus_scripts.download.mp.Process', side_effect=no_process),
+            patch('src.papyrus_scripts.download.mp.Queue', side_effect=no_process),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+        self.root = Path(self._tmpdir.name) / 'papyrus' / '2022.04.2'
+
+    def _restore_pystow_home(self):
+        if self._old_pystow_home is None:
+            os.environ.pop('PYSTOW_HOME', None)
+        else:
+            os.environ['PYSTOW_HOME'] = self._old_pystow_home
+
+    def test_file_is_really_converted_and_the_xz_original_removed(self):
+        download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
+
+        parquet = self.root / '2022.04.2_combined_set_protein_targets.tsv.parquet'
+        self.assertTrue(parquet.is_file(), sorted(p.name for p in self.root.iterdir()))
+        self.assertFalse((self.root / '2022.04.2_combined_set_protein_targets.tsv.xz').exists())
+        frame = pl.read_parquet(parquet)
+        self.assertEqual(frame.height, 2)
+        self.assertEqual(frame['target_id'].to_list(), ['P1_WT', 'P2_WT'])
+
+    def test_version_is_registered_as_downloaded(self):
+        # The inline path must still register the version in versions.json
+        download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
+        registry = Path(self._tmpdir.name) / 'papyrus' / 'versions.json'
+        self.assertTrue(registry.is_file())
+        self.assertIn('2022.04.2', registry.read_text())
+
+    def test_keep_xz_still_skips_conversion_entirely(self):
+        download.download_papyrus(
+            outdir=self._tmpdir.name, version='2022.04.2', progress=False, keep_xz=True)
+        self.assertTrue((self.root / '2022.04.2_combined_set_protein_targets.tsv.xz').is_file())
+        self.assertFalse(
+            (self.root / '2022.04.2_combined_set_protein_targets.tsv.parquet').exists())
+
+    def test_progress_bars_are_drawn_and_closed(self):
+        with patch('src.papyrus_scripts.download.tqdm') as fake_tqdm:
+            download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=True)
+        # The download and conversion bars are both closed.
+        self.assertGreaterEqual(fake_tqdm.call_count, 2)
+        for call in fake_tqdm.return_value.close.call_args_list:
+            self.assertIsNotNone(call)
+        fake_tqdm.return_value.close.assert_called()
+        # The conversion bar shows the current file.
+        descriptions = [
+            c.args[0] for c in fake_tqdm.return_value.set_description.call_args_list if c.args
+        ]
+        self.assertTrue(any('Converting proteins' in d for d in descriptions), descriptions)
+
+    def test_a_failing_conversion_raises_the_same_error_as_the_process_would(self):
+        def boom(*args, **kwargs):
+            raise ValueError('could not convert string to float: ""')
+
+        with (
+            patch('src.papyrus_scripts.download.convert_xz_to_parquet', side_effect=boom),
+            self.assertRaisesRegex(RuntimeError, 'Parquet conversion failed: ValueError'),
+        ):
+            download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
+        # The original .xz is kept, so a retry resumes from it.
+        self.assertTrue((self.root / '2022.04.2_combined_set_protein_targets.tsv.xz').is_file())
 
 
 if __name__ == '__main__':

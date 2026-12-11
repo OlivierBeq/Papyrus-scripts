@@ -3,12 +3,14 @@
 """Download utilities of the Papyrus scripts."""
 
 import multiprocessing as mp
+import os
 import queue
 import shutil
 import textwrap
 import unicodedata
 import warnings
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -411,6 +413,61 @@ _PROGRESS_CHUNK = 'chunk'
 _PROGRESS_DONE = 'done'
 
 
+def _run_conversion_task(
+        task: dict,
+        on_progress: Callable[[int], None] | None = None,
+        on_reset: Callable[[], None] | None = None,
+) -> None:
+    """Convert one file to Parquet, then delete the original."""
+    fpath: Path = task['fpath']
+    parquet_path: Path = task['parquet_path']
+    if fpath.name.lower().endswith('.sd.xz'):
+        convert_sd_to_parquet(fpath, parquet_path, on_progress=on_progress)
+    else:
+        convert_xz_to_parquet(
+            fpath, parquet_path,
+            separator='\t',
+            schema_overrides=task['schema_overrides'],
+            default_dtype=task['default_dtype'],
+            null_values=task['null_values'],
+            dictionary_columns=task['dictionary_columns'],
+            on_progress=on_progress,
+            on_reset=on_reset,
+        )
+    fpath.unlink()
+
+
+def usable_cpu_count() -> int:
+    """Return the number of CPUs this process may use."""
+    try:
+        return len(os.sched_getaffinity(0))  # Linux only
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def _start_converter(
+        progress: bool,
+        # Quoted: mp.Queue is a function
+) -> 'tuple[mp.Process | None, mp.Queue | None, mp.Queue | None, queue.Queue | mp.Queue]':
+    """Start the conversion process; the first three values are None to convert inline."""
+    if usable_cpu_count() > 1:
+        try:
+            task_queue: mp.Queue = mp.Queue(maxsize=1)
+            error_queue: mp.Queue = mp.Queue()
+            progress_queue: mp.Queue = mp.Queue()
+            process = mp.Process(
+                target=_convert_worker,
+                args=(task_queue, error_queue, progress_queue, progress),
+                daemon=True,
+            )
+            process.start()
+        except (OSError, ValueError, ImportError, RuntimeError):
+            pass  # convert inline rather than fail
+        else:
+            return process, task_queue, error_queue, progress_queue
+    return None, None, None, queue.Queue()
+
+
 def _convert_worker(
         task_queue: mp.Queue,
         error_queue: mp.Queue,
@@ -430,32 +487,20 @@ def _convert_worker(
             if task is _CONVERSION_DONE:
                 error_queue.put(None)
                 return
-            fpath: Path = task['fpath']
-            parquet_path: Path = task['parquet_path']
             if progress:
                 progress_queue.put((_PROGRESS_START, task['desc'], task['total_rows']))
             try:
-                on_progress = (
-                    (lambda n: progress_queue.put((_PROGRESS_CHUNK, n)))
-                    if progress else None
+                _run_conversion_task(
+                    task,
+                    on_progress=(
+                        (lambda n: progress_queue.put((_PROGRESS_CHUNK, n)))
+                        if progress else None
+                    ),
+                    on_reset=(
+                        (lambda: progress_queue.put((_PROGRESS_RESET,)))
+                        if progress else None
+                    ),
                 )
-                if fpath.name.lower().endswith('.sd.xz'):
-                    convert_sd_to_parquet(fpath, parquet_path, on_progress=on_progress)
-                else:
-                    convert_xz_to_parquet(
-                        fpath, parquet_path,
-                        separator='\t',
-                        schema_overrides=task['schema_overrides'],
-                        default_dtype=task['default_dtype'],
-                        null_values=task['null_values'],
-                        dictionary_columns=task['dictionary_columns'],
-                        on_progress=on_progress,
-                        on_reset=(
-                            (lambda: progress_queue.put((_PROGRESS_RESET,)))
-                            if progress else None
-                        ),
-                    )
-                fpath.unlink()
             except BaseException as exc:
                 error_queue.put(f'{type(exc).__name__}: {exc}')
                 return
@@ -639,12 +684,12 @@ def download_papyrus(outdir: str | Path | None = None,
         sizes: dict = {}
         metadata_loaded = False
 
-        # Conversion runs in a separate process
+        # Conversion runs in a separate process, or inline
         # noqa: B023 below: closures are only called within this iteration
         converter_process: mp.Process | None = None
         task_queue: mp.Queue | None = None
         error_queue: mp.Queue | None = None
-        progress_queue: mp.Queue | None = None
+        progress_queue: queue.Queue | mp.Queue | None = None
         converting_pbar: tqdm | None = None
         current_desc = ''
         current_rows = 0
@@ -735,6 +780,34 @@ def download_papyrus(outdir: str | Path | None = None,
                     converting_pbar.update(shortfall)  # noqa: B023
             converting_pbar.close()  # noqa: B023
 
+        def _convert_inline(task) -> None:
+            """Convert one file in this process."""
+            if task is _CONVERSION_DONE:
+                return
+            if progress_queue is None:  # noqa: B023
+                raise RuntimeError('progress_queue not created')
+
+            def _report(message) -> None:
+                # Nothing else drains the queue meanwhile
+                progress_queue.put(message)  # noqa: B023
+                _drain_progress_queue()  # noqa: B023
+
+            if progress:  # noqa: B023
+                _report((_PROGRESS_START, task['desc'], task['total_rows']))
+            try:
+                _run_conversion_task(
+                    task,
+                    on_progress=(lambda n: _report((_PROGRESS_CHUNK, n))) if progress else None,  # noqa: B023
+                    on_reset=(lambda: _report((_PROGRESS_RESET,))) if progress else None,  # noqa: B023
+                )
+            except Exception as exc:
+                # Same message as the converter process
+                raise RuntimeError(
+                    f'Parquet conversion failed: {type(exc).__name__}: {exc}',
+                ) from exc
+            if progress:  # noqa: B023
+                _report((_PROGRESS_DONE,))
+
         def _enqueue(item) -> None:
             """Put *item* on task_queue, staying responsive while backpressured.
 
@@ -748,7 +821,12 @@ def download_papyrus(outdir: str | Path | None = None,
 
             A dead converter never drains task_queue again, so liveness is
             checked on every timeout instead of retrying forever.
+
+            Converts inline without a converter process.
             """
+            if converter_process is None:  # noqa: B023
+                _convert_inline(item)  # noqa: B023
+                return
             if task_queue is None:  # noqa: B023
                 raise RuntimeError('task_queue not created')
             while True:
@@ -778,9 +856,6 @@ def download_papyrus(outdir: str | Path | None = None,
                     if parquet_path is not None and not parquet_path.is_file():
                         to_convert_ftypes.append((ftype, entry['sha256']))
 
-            task_queue = mp.Queue(maxsize=1)
-            error_queue = mp.Queue()
-            progress_queue = mp.Queue()
             if progress:
                 converting_pbar = tqdm(
                     # Unknown total until sizes is loaded, unless nothing to convert.
@@ -789,12 +864,7 @@ def download_papyrus(outdir: str | Path | None = None,
                     ncols=notebook_safe_ncols(_PBAR_NCOLS), position=1,
                 )
                 widen_indeterminate_notebook_bar(converting_pbar)
-            converter_process = mp.Process(
-                target=_convert_worker,
-                args=(task_queue, error_queue, progress_queue, progress),
-                daemon=True,
-            )
-            converter_process.start()
+            converter_process, task_queue, error_queue, progress_queue = _start_converter(progress)
 
         try:
             for ftype in ordered_ftypes:
@@ -928,8 +998,6 @@ def download_papyrus(outdir: str | Path | None = None,
                                         # reset() syncs the widget's max too, unlike plain `.total =`.
                                         converting_pbar.reset(total=sum(per_file_rows))
                             metadata_loaded = True
-                        if task_queue is None:
-                            raise RuntimeError('task_queue not created')
                         schema_key = _SCHEMA_KEY_BY_FTYPE.get(ftype)
                         _enqueue({
                             'fpath': fpath,
@@ -951,7 +1019,8 @@ def download_papyrus(outdir: str | Path | None = None,
                     raise RuntimeError('task_queue not created') from None
                 _enqueue(_CONVERSION_DONE)
                 _wait_for_converter()
-                _close_converting_pbar(success=False)
+            # Also closes the bar of an inline conversion
+            _close_converting_pbar(success=False)
             if progress:
                 pbar.close()
             raise
@@ -970,6 +1039,9 @@ def download_papyrus(outdir: str | Path | None = None,
                 if progress:
                     pbar.close()
                 raise RuntimeError(f'Parquet conversion failed: {error}')
+        elif not keep_xz:
+            # Inline conversions are already done
+            _close_converting_pbar(success=True)
 
         if progress:
             pbar.close()
