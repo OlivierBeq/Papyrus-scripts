@@ -760,6 +760,30 @@ def get_latest_online_version() -> PapyrusVersion:
     return get_online_versions()[-1]
 
 
+def version_file_types(
+        version: str | PapyrusVersion,
+        offline: bool = True,
+) -> frozenset[str] | None:
+    """Return the file types a Papyrus release ships, as named in links.json.
+
+    :param version: release to look up
+    :param offline: use the bundled links.json
+    :returns: the file types, or None if the release is unknown
+    """
+    try:
+        links = get_papyrus_links(offline=offline)
+    except (OSError, ValueError):  # unreadable links.json
+        return None
+    pv = version if isinstance(version, PapyrusVersion) else PapyrusVersion(version=version)
+    entry = links.get(pv.version)
+    if entry is None:
+        entry = links.get(pv.version_old_fmt)
+    if not isinstance(entry, dict):
+        return None
+    # '__' keys are notices, not files
+    return frozenset(key for key in entry if not key.startswith('__'))
+
+
 def _set_root_folder(root_folder: str | Path | None = None):
     """Set the root folder for Papyrus data tree."""
     if root_folder is not None:

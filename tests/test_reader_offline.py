@@ -11,7 +11,7 @@ import tempfile
 import unittest
 import warnings
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pandas as pd
 import polars as pl
@@ -42,7 +42,7 @@ def _write_xz_tsv(path: Path, df: pl.DataFrame) -> None:
         fh.write(df.write_csv(separator='\t').encode())
 
 
-def _write_json(path: Path, data: dict) -> None:
+def _write_json(path: Path, data: dict | list) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, 'w') as fh:
         json.dump(data, fh)
@@ -226,6 +226,34 @@ def build_fixture(root: Path) -> None:
     })
 
 
+#: A release shipping ProDEC descriptors (added in 2022.11), unlike the fixture above.
+_PRODEC_VERSION = '2024.09.2'
+_PRODEC_PREFIX = '05.7'
+
+
+def _build_prodec_fixture(root: Path) -> None:
+    """Populate *root* with a release holding only its ProDEC descriptor file.
+
+    :param root: empty directory to use as PYSTOW_HOME-equivalent
+    """
+    version_dir = root / 'papyrus' / _PRODEC_VERSION
+    (root / 'papyrus').mkdir(parents=True, exist_ok=True)
+    _write_json(root / 'papyrus' / 'versions.json', [_PRODEC_VERSION])
+    _write_xz_tsv(
+        version_dir / 'descriptors' / f'{_PRODEC_PREFIX}_combined_protdescs_ProDEC.tsv.xz',
+        pl.DataFrame({
+            'target_id': _TARGET_IDS,
+            'ProDEC_1': [1.5, 2.5],
+            'ProDEC_2': [3.5, 4.5],
+        }),
+    )
+    _write_json(version_dir / 'data_types.json', {
+        'prodec': {'target_id': 'str', 'ProDEC_1': 'float', 'ProDEC_2': 'float'},
+    })
+    # No 'prodec' row, as in the real data_size.json.
+    _write_json(version_dir / 'data_size.json', {'papyrus_proteins': 2})
+
+
 def convert_all_tabular_to_parquet(root: Path) -> None:
     """Convert every ``.tsv.xz``/``.sd.xz`` under *root* to ``.parquet``, deleting the original."""
     version_dir = root / 'papyrus' / VERSION
@@ -389,7 +417,8 @@ class _ReaderOfflineTests:
             )
 
     def test_validate_protein_descriptor_type_accepts_what_can_be_read(self):
-        for desc_type in ('unirep', 'custom', self._mock_prodec_transform(), Mock(spec=Descriptor)):
+        for desc_type in ('unirep', 'prodec', 'custom',
+                          self._mock_prodec_transform(), Mock(spec=Descriptor)):
             with self.subTest(desc_type=desc_type):
                 self.assertIsNone(reader.validate_protein_descriptor_type(desc_type))
 
@@ -400,11 +429,62 @@ class _ReaderOfflineTests:
                     reader.validate_protein_descriptor_type(desc_type)
                 self.assertIn(repr(desc_type), str(ctx.exception))
 
-    def test_validate_protein_descriptor_type_explains_prodec(self):
-        # 'prodec' is a download_papyrus name, so it is explained
+    def test_validate_protein_descriptor_type_rejects_prodec_for_a_release_without_it(self):
+        # ProDEC descriptors were only added in 2022.11.
         with self.assertRaises(ValueError) as ctx:
-            reader.validate_protein_descriptor_type('prodec')
-        self.assertIn('ProDEC Descriptor or Transform', str(ctx.exception))
+            reader.validate_protein_descriptor_type('prodec', version='2022.04.2')
+        self.assertIn('2022.04.2', str(ctx.exception))
+        self.assertIn('prodec', str(ctx.exception))
+
+    def test_validate_protein_descriptor_type_accepts_prodec_for_a_release_with_it(self):
+        for version in ('2022.11.1', '2024.09.2'):
+            with self.subTest(version=version):
+                self.assertIsNone(
+                    reader.validate_protein_descriptor_type('prodec', version=version))
+
+    def test_validate_protein_descriptor_type_accepts_unirep_for_every_release(self):
+        for version in ('2022.04.2', '2024.09.2'):
+            with self.subTest(version=version):
+                self.assertIsNone(
+                    reader.validate_protein_descriptor_type('unirep', version=version))
+
+    def test_validate_protein_descriptor_type_does_not_judge_an_unknown_release(self):
+        # A release missing from the link table is not refused.
+        with patch('src.papyrus_scripts.reader.version_file_types', return_value=None):
+            self.assertIsNone(
+                reader.validate_protein_descriptor_type('prodec', version='2022.04.2'))
+
+    def test_prodec_is_read_from_the_file_papyrus_ships(self):
+        # The precomputed file, not the ProDEC library.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _build_prodec_fixture(root)
+            df = reader.read_protein_descriptors(
+                desc_type='prodec', version=_PRODEC_VERSION, source_path=str(root),
+            )
+        self.assertEqual(sorted(df['target_id']), _TARGET_IDS)
+        self.assertIn('ProDEC_1', df.columns)
+        self.assertEqual(df.schema['ProDEC_1'], pl.Float64)
+
+    def test_prodec_ids_filter(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _build_prodec_fixture(root)
+            df = reader.read_protein_descriptors(
+                desc_type='prodec', version=_PRODEC_VERSION, source_path=str(root),
+                ids=['P1'],
+            )
+        self.assertEqual(df['target_id'].to_list(), ['P1'])
+
+    def test_prodec_for_a_release_without_it_raises_before_looking_for_a_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _build_prodec_fixture(root)
+            with self.assertRaises(ValueError) as ctx:
+                reader.read_protein_descriptors(
+                    desc_type='prodec', version=VERSION, source_path=self.ROOT,
+                )
+        self.assertIn(VERSION, str(ctx.exception))
 
     def test_protein_descriptors_custom_ids_filter(self):
         with tempfile.TemporaryDirectory() as d:

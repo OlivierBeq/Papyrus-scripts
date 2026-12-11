@@ -1214,6 +1214,46 @@ class TestGetPapyrusLinksAndAliases(unittest.TestCase):
         self.assertEqual(self._aliases_path.read_text(), response.text)
 
 
+class TestVersionFileTypes(unittest.TestCase):
+    """Against the real (offline) links.json shipped with the package."""
+
+    def test_lists_the_file_types_a_release_ships(self):
+        shipped = IO.version_file_types('2024.09.2')
+        self.assertIn('proteins_prodec', shipped)
+        self.assertIn('2D_papyrus', shipped)
+
+    def test_prodec_is_absent_from_releases_that_predate_it(self):
+        for version in ('2022.04.2', '2022.08.3'):
+            with self.subTest(version=version):
+                self.assertNotIn('proteins_prodec', IO.version_file_types(version))
+
+    def test_accepts_a_papyrus_version_object(self):
+        pv = IO.PapyrusVersion(version='2024.09.2')
+        self.assertEqual(IO.version_file_types(pv), IO.version_file_types('2024.09.2'))
+
+    def test_old_format_key_resolves_to_the_same_release(self):
+        self.assertEqual(IO.version_file_types('05.7'), IO.version_file_types('2024.09.2'))
+
+    def test_notice_fields_are_not_reported_as_files(self):
+        links = {'2024.09.2': {'__deprecated__': 'gone', 'proteins': {}}}
+        with mock.patch.object(IO, 'get_papyrus_links', return_value=links):
+            self.assertEqual(IO.version_file_types('2024.09.2'), frozenset({'proteins'}))
+
+    def test_unknown_release_yields_none_rather_than_an_empty_set(self):
+        # Unknown is not the same as a release that ships nothing.
+        with mock.patch.object(IO, 'get_papyrus_links', return_value={}):
+            self.assertIsNone(IO.version_file_types('2024.09.2'))
+
+    def test_unreadable_links_file_yields_none(self):
+        with mock.patch.object(IO, 'get_papyrus_links', side_effect=OSError):
+            self.assertIsNone(IO.version_file_types('2024.09.2'))
+
+    def test_offline_by_default(self):
+        with mock.patch.object(IO, 'new_session') as mock_new_session:
+            IO.version_file_types('2024.09.2')
+        mock_new_session.assert_not_called()
+
+
 class TestPapyrusVersion(unittest.TestCase):
     """These rely on the real (offline) aliases.json shipped with the package.
 

@@ -10,17 +10,13 @@ from pathlib import Path
 
 import polars as pl
 
-from src.papyrus_scripts.reader import _read_custom_protein_descriptors, _read_unirep
+from src.papyrus_scripts.reader import (
+    _read_custom_protein_descriptors,
+    _read_protein_descriptor_file,
+)
 
 
-class TestReadUnirep(unittest.TestCase):
-    """Regression test: _read_unirep used to take a `lazy` flag whose True
-    branch did pl.scan_csv(...).collect() - immediately materialising, so
-    the "lazy" path never actually streamed anything and was functionally
-    identical to the eager pl.read_csv() path, just via a slower detour.
-    Simplified to always read eagerly; verify the output is unaffected.
-    """
-
+class TestReadProteinDescriptorFile(unittest.TestCase):
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
         self.fpath = Path(self._tmpdir.name) / 'unirep.tsv'
@@ -33,16 +29,16 @@ class TestReadUnirep(unittest.TestCase):
         self._tmpdir.cleanup()
 
     def test_renames_target_name_column(self):
-        result = _read_unirep(self.fpath, schema={}, ids=None)
+        result = _read_protein_descriptor_file(self.fpath, schema={}, ids=None)
         self.assertIn('target_id', result.columns)
         self.assertNotIn('TARGET_NAME', result.columns)
 
     def test_filters_by_ids(self):
-        result = _read_unirep(self.fpath, schema={}, ids=['P1', 'P3'])
+        result = _read_protein_descriptor_file(self.fpath, schema={}, ids=['P1', 'P3'])
         self.assertEqual(sorted(result['target_id']), ['P1', 'P3'])
 
     def test_no_ids_keeps_everything(self):
-        result = _read_unirep(self.fpath, schema={}, ids=None)
+        result = _read_protein_descriptor_file(self.fpath, schema={}, ids=None)
         self.assertEqual(len(result), 3)
 
 

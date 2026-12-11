@@ -1466,12 +1466,14 @@ class PapyrusDescriptorSet:
             desc_type: str,
             progress: bool = False,
     ) -> None:
-        """Record *dataset* and *desc_type*; nothing is loaded until :meth:`aggregate`."""
-        if desc_type not in reader._VALID_DESC_TYPES:
-            raise ValueError(
-                f'desc_type must be one of {sorted(reader._VALID_DESC_TYPES)}, '
-                f'got {desc_type!r}',
-            )
+        """Record *dataset* and *desc_type*; nothing is loaded until :meth:`aggregate`.
+
+        :raises ValueError: if *desc_type* is invalid
+        """
+        # Fail early: a download cannot fix an invalid descriptor type
+        reader.validate_molecular_descriptor_type(
+            desc_type, is3d=dataset.papyrus_params['is3d'],
+        )
         self._dataset = dataset
         self._desc_type = desc_type
         self._default_progress = progress
@@ -1571,15 +1573,18 @@ class ProteinSet(ABC):
         Downloads the descriptor file if not yet available locally (except
         for ``'custom'`` - not Papyrus-hosted).
 
-        :param desc_type: descriptor type: ``'unirep'``, ``'custom'``, or a
-            ProDEC :class:`~prodec.Descriptor` / :class:`~prodec.Transform`
+        :param desc_type: descriptor type: ``'unirep'``, ``'prodec'``,
+            ``'custom'``, or a ProDEC :class:`~prodec.Descriptor` /
+            :class:`~prodec.Transform`
         :param progress: show progress while aggregating
         :param custom_descriptor_path: path to the custom TSV descriptor
             file; required (and only used) when *desc_type* is ``'custom'``
-        :raises ValueError: if *desc_type* is invalid
+        :raises ValueError: if *desc_type* is unknown or not shipped with this version
         """
         # Fail early: a download cannot fix an invalid descriptor type
-        reader.validate_protein_descriptor_type(desc_type)
+        reader.validate_protein_descriptor_type(
+            desc_type, version=self.papyrus_params['version'],
+        )
         self.data = self.aggregate(progress)
         ids = self.data['target_id'].unique().to_list()
         if desc_type == 'custom':

@@ -23,6 +23,7 @@ from .utils.IO import (
     papyrus_version_module,
     process_data_version,
     read_jsonfile,
+    version_file_types,
     widen_indeterminate_notebook_bar,
 )
 from .utils.mol_reader import MolSupplier
@@ -93,7 +94,36 @@ _MOL_DESC_REGISTRY = {
     'fingerprint': (r'\d+\.\d+_combined_{dim}D_moldescs_{fp}\.tsv.*',              '{fp}',               (False, True)),
 }
 
-_VALID_DESC_TYPES = frozenset(_MOL_DESC_REGISTRY) | {'all'}
+#: Valid desc_type values of read_molecular_descriptors
+MOLECULAR_DESCRIPTOR_TYPES: frozenset[str] = frozenset(_MOL_DESC_REGISTRY) | {'all'}
+
+#: Internal alias
+_VALID_DESC_TYPES = MOLECULAR_DESCRIPTOR_TYPES
+
+
+def validate_molecular_descriptor_type(desc_type: str, is3d: bool | None = None) -> None:
+    """Raise unless :func:`read_molecular_descriptors` can read *desc_type*.
+
+    :param desc_type: the value to check
+    :param is3d: if given, also check this variant exists
+    :raises ValueError: if *desc_type* is invalid
+    """
+    if desc_type not in MOLECULAR_DESCRIPTOR_TYPES:
+        raise ValueError(
+            f'desc_type must be one of {sorted(MOLECULAR_DESCRIPTOR_TYPES)}, '
+            f'got {desc_type!r}',
+        )
+    if is3d is None or desc_type == 'all':
+        return
+    dims = _MOL_DESC_REGISTRY[desc_type][2]
+    if is3d not in dims:
+        shipped = '3D' if is3d else '2D'
+        other   = '2D' if is3d else '3D'
+        raise ValueError(
+            f'Papyrus ships no {shipped} {desc_type} descriptors, only {other} ones. '
+            f"Use is3d={not is3d}, another descriptor, or 'all', which reads "
+            f'whichever apply.',
+        )
 
 
 def _resolve_mol_desc_pattern(key: str, is3d: bool):
@@ -239,11 +269,8 @@ def read_molecular_descriptors(
     :param keep_original_files: keep each ``.tsv.xz`` original after conversion
     :raises ValueError: if *desc_type* is not recognised
     """
-    if desc_type not in _VALID_DESC_TYPES:
-        raise ValueError(
-            f'desc_type must be one of {sorted(_VALID_DESC_TYPES)}, '
-            f'got {desc_type!r}',
-        )
+    # Name only: a missing variant raises FileNotFoundError below
+    validate_molecular_descriptor_type(desc_type)
 
     if desc_type == 'all' and ids is None:
         warnings.warn(
@@ -284,30 +311,62 @@ def read_molecular_descriptors(
     return joined if lazy else joined.collect(engine='streaming')
 
 
+#: {name: (filename pattern, data_types.json key, links.json file type)}
+_PROT_DESC_REGISTRY: dict[str, tuple[str, str, str]] = {
+    'unirep': (
+        r'(?:\d+\.\d+_combined_prot_embeddings_unirep\.tsv.*)'
+        r'|(?:\d+\.\d+_combined_protdescs_unirep\.tsv.*)',
+        'unirep', 'proteins_unirep',
+    ),
+    'prodec': (
+        r'\d+\.\d+_combined_protdescs_ProDEC\.tsv.*',
+        'prodec', 'proteins_prodec',
+    ),
+}
+
 #: Valid desc_type names of read_protein_descriptors
-PROTEIN_DESCRIPTOR_TYPES: frozenset[str] = frozenset({'unirep', 'custom'})
+PROTEIN_DESCRIPTOR_TYPES: frozenset[str] = frozenset(_PROT_DESC_REGISTRY) | {'custom'}
 
 
-def validate_protein_descriptor_type(desc_type: str | Descriptor | Transform) -> None:
+def _release_ships_protein_descriptor(desc_type: str, version: VersionArg) -> bool:
+    """Return whether a release ships *desc_type*'s file (True if unknown)."""
+    _pattern, _key, ftype = _PROT_DESC_REGISTRY[desc_type]
+    if not isinstance(version, (str, PapyrusVersion)):
+        return True
+    try:
+        shipped = version_file_types(version)
+    except ValueError:  # unresolvable version
+        return True
+    return shipped is None or ftype in shipped
+
+
+def validate_protein_descriptor_type(
+        desc_type: str | Descriptor | Transform,
+        version: VersionArg | None = None,
+) -> None:
     """Raise unless :func:`read_protein_descriptors` can read *desc_type*.
 
     :param desc_type: the value to check
+    :param version: if given, also check the release ships it
     :raises ValueError: if *desc_type* is invalid
     """
     if isinstance(desc_type, (Descriptor, Transform)):
         return
-    if isinstance(desc_type, str) and desc_type in PROTEIN_DESCRIPTOR_TYPES:
-        return
-    hint = ''
-    if isinstance(desc_type, str) and desc_type.lower() == 'prodec':
-        hint = (
-            " Papyrus' precomputed ProDEC descriptors are not read back: pass a "
-            'ProDEC Descriptor or Transform to compute them from the sequences.'
+    if not isinstance(desc_type, str) or desc_type not in PROTEIN_DESCRIPTOR_TYPES:
+        raise ValueError(
+            f'desc_type must be one of {sorted(PROTEIN_DESCRIPTOR_TYPES)}, or a ProDEC '
+            f'Descriptor/Transform, got {desc_type!r}.',
         )
-    raise ValueError(
-        f'desc_type must be one of {sorted(PROTEIN_DESCRIPTOR_TYPES)}, or a ProDEC '
-        f'Descriptor/Transform, got {desc_type!r}.{hint}',
-    )
+    if (
+        version is not None
+        and desc_type in _PROT_DESC_REGISTRY
+        and not _release_ships_protein_descriptor(desc_type, version)
+    ):
+        raise ValueError(
+            f'Papyrus version {version} ships no {desc_type} protein descriptors. '
+            f'Use a version that does, or pass a ProDEC Descriptor/Transform to '
+            f'compute descriptors from the sequences instead.',
+        )
 
 
 def read_protein_descriptors(
@@ -322,7 +381,9 @@ def read_protein_descriptors(
 ) -> pl.DataFrame:
     """Read protein descriptors.
 
-    :param desc_type: ``'unirep'``, ``'custom'``, or a ProDEC
+    Precomputed ProDEC descriptors exist from Papyrus 2022.11 on.
+
+    :param desc_type: ``'unirep'``, ``'prodec'``, ``'custom'``, or a ProDEC
         :class:`~prodec.Descriptor` / :class:`~prodec.Transform`
     :param version: dataset version to read (ignored for ``'custom'``)
     :param chunksize: currently has no effect; the returned DataFrame is
@@ -334,8 +395,9 @@ def read_protein_descriptors(
     :param keep_original_files: keep ``.tsv.xz`` original(s) after conversion;
         ignored for ``desc_type='custom'``
     :param kwargs: extra keyword arguments forwarded to ProDEC ``pandas_get``
-    :raises ValueError: if *desc_type* is invalid
+    :raises ValueError: if *desc_type* is invalid for the release
     """
+    # The release is checked once resolved
     validate_protein_descriptor_type(desc_type)
     if desc_type == 'custom':
         if source_path is None or not Path(source_path).is_file():
@@ -373,21 +435,20 @@ def read_protein_descriptors(
         )
         return pl.from_pandas(descriptors.rename(columns={'ID': 'target_id'}))
 
-    if desc_type == 'unirep':
+    if desc_type in _PROT_DESC_REGISTRY:
+        pattern, key, _ftype = _PROT_DESC_REGISTRY[desc_type]
         pv         = _resolve_version(version, source_path)
+        validate_protein_descriptor_type(desc_type, version=pv)
         source_mod = papyrus_version_module(pv, root_folder=source_path)
         schemas    = load_data_type_schemas(source_mod)
-        unirep_files = locate_file(
-            source_mod.join('descriptors'),
-            r'(?:\d+\.\d+_combined_prot_embeddings_unirep\.tsv.*)'
-            r'|(?:\d+\.\d+_combined_protdescs_unirep\.tsv.*)',
-        )
-        return _read_unirep(
-            _prefer_parquet(unirep_files),
-            schema=schemas.get('unirep', {}),
+        files      = locate_file(source_mod.join('descriptors'), pattern)
+        return _read_protein_descriptor_file(
+            _prefer_parquet(files),
+            schema=schemas.get(key, {}),
             ids=ids,
-            total=_data_sizes(source_mod).get('unirep'),
+            total=_data_sizes(source_mod).get(key),
             keep_original_files=keep_original_files,
+            section=key,
         )
 
     # Unreachable
@@ -452,11 +513,7 @@ def molecular_descriptors_available(
     :param source_path: root directory for Papyrus data
     :raises ValueError: if *desc_type* is not recognised
     """
-    if desc_type not in _VALID_DESC_TYPES:
-        raise ValueError(
-            f'desc_type must be one of {sorted(_VALID_DESC_TYPES)}, '
-            f'got {desc_type!r}',
-        )
+    validate_molecular_descriptor_type(desc_type)
 
     pv         = _resolve_version(version, source_path)
     source_mod = papyrus_version_module(pv, root_folder=source_path)
@@ -558,17 +615,19 @@ def _read_structures_chunked(
             pbar.close()
 
 
-def _read_unirep(
+def _read_protein_descriptor_file(
     filepath: str | Path,
     schema: dict,
     ids: list[str] | None,
     total: int | None = None,
     keep_original_files: bool = True,
+    section: str = 'unirep',
 ) -> pl.DataFrame:
+    """Read a precomputed protein-descriptor file."""
     df = _scan_tabular(
         Path(filepath), total=total, keep_original_files=keep_original_files,
         separator='\t', schema_overrides=schema,
-        default_dtype=data_type_section_default('unirep'),
+        default_dtype=data_type_section_default(section),
     ).collect()
     if 'TARGET_NAME' in df.columns:
         df = df.rename({'TARGET_NAME': 'target_id'})

@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import polars as pl
+import prodec
 
 from src.papyrus_scripts import oop as oop_mod
 from src.papyrus_scripts.fingerprint import MorganFingerprint
@@ -1472,13 +1473,17 @@ class TestProteinDescriptorsDoNotLoopOnABadType(unittest.TestCase):
         mock_download.assert_not_called()
         self.assertIn('propdec', str(ctx.exception))
 
-    def test_prodec_string_is_rejected_with_an_explanation(self):
-        # Papyrus hosts ProDEC descriptors, but they cannot be read back
-        with patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download:
-            with self.assertRaises(ValueError) as ctx:
-                self._protein_set().protein_descriptors('prodec')
+    def test_a_prodec_descriptor_object_needs_no_download(self):
+        # Computed from the sequences
+        expected = pl.DataFrame({'target_id': ['P1'], 'BLOSUM1': [0.5]})
+        with (
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            patch('src.papyrus_scripts.oop.reader.read_protein_descriptors',
+                  return_value=expected),
+        ):
+            result = self._protein_set().protein_descriptors(MagicMock(spec=prodec.Descriptor))
+        self.assertIs(result, expected)
         mock_download.assert_not_called()
-        self.assertIn('ProDEC Descriptor or Transform', str(ctx.exception))
 
     def test_a_missing_file_is_downloaded_once_and_the_error_then_propagates(self):
         with (
@@ -1512,6 +1517,88 @@ class TestProteinDescriptorsDoNotLoopOnABadType(unittest.TestCase):
             result = self._protein_set().protein_descriptors('unirep')
         self.assertIs(result, expected)
         mock_download.assert_not_called()
+
+
+class TestProteinDescriptorsPerVersion(unittest.TestCase):
+    """ProDEC descriptors only exist from 2022.11 on."""
+
+    def _protein_set(self, version):
+        params = dict(
+            version=IO.PapyrusVersion(version=version), is3d=False, plusplus=True,
+            chunksize=None, source_path=None, download_progress=False,
+            keep_original_files=False, disk_margin=0.10,
+        )
+        return PapyrusProteinSet(
+            pl.DataFrame({'target_id': ['P1']}), params, num_proteins=1,
+        )
+
+    def test_prodec_on_a_release_without_it_raises_without_downloading(self):
+        with patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download:
+            with self.assertRaises(ValueError) as ctx:
+                self._protein_set('2022.04.2').protein_descriptors('prodec')
+        mock_download.assert_not_called()
+        self.assertIn('2022.04.2', str(ctx.exception))
+
+    def test_prodec_on_a_release_with_it_is_read(self):
+        expected = pl.DataFrame({'target_id': ['P1'], 'ProDEC_1': [1.5]})
+        with (
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            patch('src.papyrus_scripts.oop.reader.read_protein_descriptors',
+                  return_value=expected) as mock_read,
+        ):
+            result = self._protein_set('2024.09.2').protein_descriptors('prodec')
+        self.assertIs(result, expected)
+        mock_download.assert_not_called()
+        self.assertEqual(mock_read.call_args.kwargs['desc_type'], 'prodec')
+
+    def test_prodec_is_downloaded_once_when_the_release_has_it_but_the_file_is_missing(self):
+        expected = pl.DataFrame({'target_id': ['P1'], 'ProDEC_1': [1.5]})
+        with (
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            patch('src.papyrus_scripts.oop.reader.read_protein_descriptors',
+                  side_effect=[FileNotFoundError('not yet'), expected]),
+        ):
+            result = self._protein_set('2022.11.1').protein_descriptors('prodec')
+        self.assertIs(result, expected)
+        self.assertEqual(mock_download.call_count, 1)
+        self.assertEqual(mock_download.call_args.kwargs['descriptors'], 'prodec')
+
+
+class TestMolecularDescriptorTypeIsCheckedUpFront(unittest.TestCase):
+
+    @staticmethod
+    def _dataset(is3d):
+        dataset = make_dataset()
+        dataset.papyrus_params['is3d'] = is3d
+        return dataset
+
+    def test_unknown_descriptor_name_is_refused_at_construction(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._dataset(False).molecular_descriptors('mold3')
+        self.assertIn('mold3', str(ctx.exception))
+
+    def test_two_dimensional_only_descriptor_is_refused_for_a_3d_dataset(self):
+        # Papyrus ships mold2 and CDDD for the 2D set only.
+        for desc_type in ('mold2', 'cddd'):
+            with self.subTest(desc_type=desc_type):
+                with patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download:
+                    with self.assertRaises(ValueError) as ctx:
+                        self._dataset(True).molecular_descriptors(desc_type)
+                mock_download.assert_not_called()
+                self.assertIn(desc_type, str(ctx.exception))
+
+    def test_the_same_descriptor_is_accepted_for_a_2d_dataset(self):
+        for desc_type in ('mold2', 'cddd', 'mordred', 'fingerprint', 'all'):
+            with self.subTest(desc_type=desc_type):
+                self.assertIsNotNone(self._dataset(False).molecular_descriptors(desc_type))
+
+    def test_all_is_accepted_in_3d_since_it_reads_whichever_apply(self):
+        self.assertIsNotNone(self._dataset(True).molecular_descriptors('all'))
+
+    def test_descriptors_shipped_in_both_dimensions_are_accepted_in_3d(self):
+        for desc_type in ('mordred', 'fingerprint'):
+            with self.subTest(desc_type=desc_type):
+                self.assertIsNotNone(self._dataset(True).molecular_descriptors(desc_type))
 
 
 class TestPapyrusDatasetVersions(unittest.TestCase):
