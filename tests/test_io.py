@@ -8,6 +8,7 @@ directory is redirected to a temporary folder, and offline fixture files
 """
 
 import gzip
+import io
 import json
 import lzma
 import os
@@ -520,6 +521,76 @@ class TestConvertXzToParquetDispatch(unittest.TestCase):
         result = pl.read_parquet(self.out_path)
         self.assertEqual(result.height, 20)
         self.assertEqual(result.columns, ['connectivity', 'value'])
+
+
+class TestPapyrusFileLabel(unittest.TestCase):
+    """papyrus_file_label returns short progress-bar labels."""
+
+    def test_known_files_map_to_their_file_type(self):
+        cases = {
+            '05.7_combined_set_without_stereochemistry.tsv.xz': '2D_papyrus',
+            '05.7_combined_set_with_stereochemistry.tsv.xz': '3D_papyrus',
+            '05.7_combined_set_protein_targets.tsv.xz': 'proteins',
+            '05.7_combined_2D_moldescs_ECFP6.tsv.xz': '2D_fingerprint',
+            '05.7_combined_3D_moldescs_E3FP.tsv.xz': '3D_fingerprint',
+            '05.7_combined_2D_moldescs_CDDDs.tsv.xz': '2D_cddd',
+            '05.7_combined_2D_moldescs_mordred2D.tsv.xz': '2D_mordred',
+            '05.7_combined_2D_set_without_stereochemistry.sd.xz': '2D_structures',
+            '05.7_combined_protdescs_ProDEC.tsv.xz': 'proteins_prodec',
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(IO.papyrus_file_label(name), expected)
+
+    def test_unirep_is_one_label_under_both_spellings(self):
+        # The file was renamed between releases.
+        self.assertEqual(
+            IO.papyrus_file_label('05.5_combined_prot_embeddings_unirep.tsv.xz'), 'proteins_unirep')
+        self.assertEqual(
+            IO.papyrus_file_label('05.7_combined_protdescs_unirep.tsv.xz'), 'proteins_unirep')
+
+    def test_papyruspp_is_told_apart_from_the_2d_set_it_is_named_after(self):
+        self.assertEqual(
+            IO.papyrus_file_label('05.7++_combined_set_without_stereochemistry.tsv.xz'), 'papyrus++')
+
+    def test_label_is_the_same_whatever_the_extension(self):
+        for name in ('05.7_combined_set_without_stereochemistry.tsv.xz',
+                     '05.7_combined_set_without_stereochemistry.tsv.parquet',
+                     '05.7_combined_set_without_stereochemistry.tsv.gz'):
+            with self.subTest(name=name):
+                self.assertEqual(IO.papyrus_file_label(name), '2D_papyrus')
+
+    def test_full_path_is_accepted(self):
+        path = Path('/data/papyrus/2024.09.2/05.7_combined_set_protein_targets.tsv.xz')
+        self.assertEqual(IO.papyrus_file_label(path), 'proteins')
+
+    def test_unknown_file_keeps_its_name_less_prefix_and_extensions(self):
+        self.assertEqual(
+            IO.papyrus_file_label('05.7_combined_brand_new_thing.tsv.xz'),
+            'combined_brand_new_thing')
+        self.assertEqual(IO.papyrus_file_label('README.txt'), 'README')
+
+    def test_default_bar_label_is_the_short_one(self):
+        # A real class, as notebook_safe_ncols calls issubclass() on it
+        captured = []
+
+        class SpyTqdm(IO.tqdm):
+            def __init__(self, *args, **kwargs):
+                captured.append(kwargs.get('desc'))
+                kwargs['file'] = io.StringIO()  # keep the test output clean
+                super().__init__(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as d:
+            xz_path = Path(d) / '05.7_combined_set_protein_targets.tsv.xz'
+            with lzma.open(xz_path, 'wb') as fh:
+                fh.write(pl.DataFrame({'target_id': ['P1']}).write_csv(separator='\t').encode())
+            with mock.patch.object(IO, 'tqdm', SpyTqdm):
+                IO.convert_xz_to_parquet(
+                    xz_path, Path(d) / 'out.parquet', separator='\t', progress=True,
+                )
+        # A pandas fallback opens a second bar with the same label
+        self.assertTrue(captured)
+        self.assertEqual(set(captured), {'Converting proteins'})
 
 
 class TestNaValuesByColumn(unittest.TestCase):

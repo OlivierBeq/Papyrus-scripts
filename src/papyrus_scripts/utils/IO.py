@@ -1151,6 +1151,43 @@ def _first_type_mismatch(established: pa.Schema, candidate: pa.Schema) -> str | 
 _STATISTICS_COLUMN_LIMIT = 64
 
 
+#: Version prefix of file names, e.g. '05.7_' or '05.7++_'
+_FILE_VERSION_PREFIX = re.compile(r'^\d+\.\d+(?P<pp>\+\+)?_')
+
+#: Progress-bar labels of file stems
+_FILE_LABELS: dict[str, str] = {
+    'combined_set_without_stereochemistry':    '2D_papyrus',
+    'combined_set_with_stereochemistry':       '3D_papyrus',
+    'combined_2D_set_without_stereochemistry': '2D_structures',
+    'combined_3D_set_with_stereochemistry':    '3D_structures',
+    'combined_set_protein_targets':            'proteins',
+    'combined_2D_moldescs_mold2':              '2D_mold2',
+    'combined_2D_moldescs_CDDDs':              '2D_cddd',
+    'combined_2D_moldescs_mordred2D':          '2D_mordred',
+    'combined_3D_moldescs_mordred3D':          '3D_mordred',
+    'combined_2D_moldescs_ECFP6':              '2D_fingerprint',
+    'combined_3D_moldescs_E3FP':               '3D_fingerprint',
+    # unirep was renamed between releases
+    'combined_prot_embeddings_unirep':         'proteins_unirep',
+    'combined_protdescs_unirep':               'proteins_unirep',
+    'combined_protdescs_ProDEC':               'proteins_prodec',
+}
+
+
+def papyrus_file_label(path: str | Path) -> str:
+    """Return a short label of a Papyrus file, for a progress bar.
+
+    :param path: path or name of the file
+    :returns: the file type, else the bare file name
+    """
+    name = Path(path).name
+    prefix = _FILE_VERSION_PREFIX.match(name)
+    stem = (name[prefix.end():] if prefix else name).split('.')[0]
+    if prefix is not None and prefix.group('pp'):
+        return 'papyrus++'
+    return _FILE_LABELS.get(stem, stem)
+
+
 def convert_xz_to_parquet(
         input_file: str | Path,
         output_file: str | Path,
@@ -1204,7 +1241,7 @@ def convert_xz_to_parquet(
 
     input_file, output_file = Path(input_file), Path(output_file)
     if desc is None:
-        desc = f'Converting {input_file.name}'
+        desc = f'Converting {papyrus_file_label(input_file)}'
     pbar = tqdm(
         desc=desc, unit=' rows', unit_scale=True, position=position,
         total=total, leave=leave, ncols=notebook_safe_ncols(ncols),
@@ -1301,7 +1338,7 @@ def _convert_xz_to_parquet_pandas(
         else []
     )
     if desc is None:
-        desc = f'Converting {input_file.name}'
+        desc = f'Converting {papyrus_file_label(input_file)}'
 
     pbar = tqdm(
         desc=desc, unit=' rows', unit_scale=True, position=position,
@@ -1454,7 +1491,7 @@ def convert_sd_to_parquet(
     for stale in output_file.parent.glob(f'{output_file.name}.*.converting'):
         stale.unlink(missing_ok=True)
     if desc is None:
-        desc = f'Converting {input_file.name}'
+        desc = f'Converting {papyrus_file_label(input_file)}'
 
     properties: list[str] = []
     seen: set[str] = set()
