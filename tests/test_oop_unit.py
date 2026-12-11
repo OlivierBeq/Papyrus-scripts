@@ -9,6 +9,7 @@ without any network access.
 """
 
 import inspect
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -1450,6 +1451,48 @@ class TestPapyrusProteinSetAndPDBProteinSet(unittest.TestCase):
         with patch('src.papyrus_scripts.oop.preprocess.consume_chunks', return_value=expected) as mock_consume:
             self.assertIs(pset.aggregate(), expected)
         self.assertIsNone(mock_consume.call_args.kwargs['total'])  # num_rows None -> _num_chunks None
+
+
+class TestPapyrusDatasetVersions(unittest.TestCase):
+    """versions() maps each version to whether it is downloaded."""
+
+    @staticmethod
+    def _versions(links, downloaded, **kwargs):
+        """Run PapyrusDataset.versions() against a fake links.json/versions.json."""
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'papyrus').mkdir()
+            with open(Path(d) / 'papyrus' / 'versions.json', 'w') as fh:
+                json.dump(downloaded, fh)
+            with patch('src.papyrus_scripts.utils.IO.get_papyrus_links',
+                       return_value={key: {} for key in links}):
+                return PapyrusDataset.versions(source_path=d, **kwargs)
+
+    def test_downloaded_versions_are_true_others_false(self):
+        result = self._versions(['2022.04.2', '2022.08.3'], ['2022.04.2'])
+        self.assertEqual(result, {'2022.04.2': True, '2022.08.3': False})
+
+    def test_keys_are_canonical_and_sorted_oldest_first(self):
+        # '05.4' and '2022.04.2' must collapse into one entry
+        result = self._versions(['2022.11.4', '05.4', '2022.04.2'], [])
+        self.assertEqual(list(result), ['2022.04.2', '2022.11.4'])
+
+    def test_version_only_available_locally_is_listed(self):
+        result = self._versions(['2022.08.3'], ['2022.04.2'])
+        self.assertEqual(result, {'2022.04.2': True, '2022.08.3': False})
+
+    def test_unresolvable_online_version_is_skipped(self):
+        result = self._versions(['2022.04.2', '9999.99.1'], [])
+        self.assertEqual(result, {'2022.04.2': False})
+
+    def test_offline_flag_is_forwarded(self):
+        with patch('src.papyrus_scripts.utils.IO.get_papyrus_links', return_value={}) as mock_links:
+            PapyrusDataset.versions(offline=True)
+        self.assertTrue(mock_links.call_args.kwargs['offline'])
+
+    def test_unreadable_metadata_yields_empty_mapping(self):
+        with patch('src.papyrus_scripts.utils.IO.get_papyrus_links', side_effect=OSError), \
+             patch('src.papyrus_scripts.utils.IO.get_downloaded_versions', side_effect=OSError):
+            self.assertEqual(PapyrusDataset.versions(), {})
 
 
 if __name__ == '__main__':

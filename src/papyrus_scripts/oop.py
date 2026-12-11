@@ -870,6 +870,35 @@ class PapyrusDataset:
             all_revisions=all_revisions,
         )
 
+    @staticmethod
+    def versions(
+            source_path: str | Path | None = None,
+            offline: bool = False,
+    ) -> dict[str, bool]:
+        """Return the online and local Papyrus versions and whether each is local.
+
+        :param source_path: root directory for Papyrus data (default: pystow's home)
+        :param offline: use the bundled list of releases only (default: False)
+        :returns: ``{version: available locally}``, oldest first
+        """
+        try:
+            online = IO.get_papyrus_links(offline=offline)
+        except (OSError, ValueError):  # missing, unreadable or malformed links.json
+            online = {}
+        try:
+            local = IO.get_downloaded_versions(source_path)
+        except (OSError, ValueError):  # no/unreadable versions.json, unknown version string
+            local = []
+        # Canonical keys merge old- and new-format names of a release
+        known: dict[str, IO.PapyrusVersion] = {pv.version: pv for pv in local}
+        for key in online:
+            try:
+                pv = IO.PapyrusVersion(version=key)
+            except ValueError:  # listed for download but absent from aliases.json
+                continue
+            known.setdefault(pv.version, pv)
+        return {pv.version: pv in local for pv in sorted(known.values())}
+
     def __repr__(self) -> str:
         """Show the class name and its non-internal papyrus_params."""
         params = ', '.join(
