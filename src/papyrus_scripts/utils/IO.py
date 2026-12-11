@@ -1122,6 +1122,23 @@ def _downcast_integer_overrides(
     return None
 
 
+def _na_values_by_column(
+        header: Sequence[str],
+        na_values: list,
+        dtype: dict,
+) -> list | dict:
+    """Return *na_values* per column, so '' is missing in non-text columns only."""
+    if '' in na_values:
+        return na_values
+    non_text = {col for col, target in dtype.items() if target != 'string'}
+    if not non_text.intersection(header):
+        return na_values
+    return {
+        col: [*na_values, ''] if col in non_text else list(na_values)
+        for col in header
+    }
+
+
 def _first_type_mismatch(established: pa.Schema, candidate: pa.Schema) -> str | None:
     """Return the name of the first field whose type in *candidate* differs from *established*, else None."""
     for field in candidate:
@@ -1277,6 +1294,12 @@ def _convert_xz_to_parquet_pandas(
         chunksize = min(chunksize, max(1000, _CHUNK_CELL_BUDGET // len(overrides)))
     forced_string_cols: set[str] = set()
     forced_float_cols: set[str] = set()
+    # Header for per-column na_values
+    header: list[str] = (
+        pd.read_csv(input_file, sep=separator, compression='xz', nrows=0).columns.tolist()
+        if '' not in na_values and any(target != 'string' for target in overrides.values())
+        else []
+    )
     if desc is None:
         desc = f'Converting {input_file.name}'
 
@@ -1307,8 +1330,10 @@ def _convert_xz_to_parquet_pandas(
                 # low_memory=False avoids DtypeWarnings breaking the progress bar
                 reader = pd.read_csv(
                     input_file, sep=separator, compression='xz', chunksize=chunksize,
-                    dtype=dtype, na_values=na_values, keep_default_na=False,
-                    low_memory=False,
+                    dtype=dtype, keep_default_na=False, low_memory=False,
+                    na_values=(
+                        _na_values_by_column(header, na_values, dtype) if header else na_values
+                    ),
                 )
                 for chunk in reader:
                     _coerce_object_columns_to_string(chunk)

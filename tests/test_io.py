@@ -149,6 +149,50 @@ class TestConvertXzToParquet(unittest.TestCase):
         result = pl.read_parquet(out_path)
         self.assertEqual(result['label'].to_list(), ['NA', 'ok'])
 
+    def test_empty_field_in_numeric_column_with_null_values_kept(self):
+        # Empty integer fields are null, text keeps ''
+        df = pl.DataFrame({
+            'target_id': [f'P{i}_WT' for i in range(4)],
+            'HGNC_symbol': ['A', '', 'NA', 'D'],
+            'Length': ['100', '', '300', ''],
+        })
+        xz_path = Path(self._tmpdir.name) / 'proteins.tsv.xz'
+        with lzma.open(xz_path, 'wb') as fh:
+            fh.write(df.write_csv(separator='\t').encode())
+        out_path = Path(self._tmpdir.name) / 'proteins.parquet'
+
+        IO.convert_xz_to_parquet(
+            xz_path, out_path, separator='\t',
+            schema_overrides={
+                'target_id': pl.Utf8, 'HGNC_symbol': pl.Utf8, 'Length': pl.UInt16,
+            },
+            null_values=[], chunksize=2,
+        )
+        result = pl.read_parquet(out_path)
+        self.assertEqual(result.schema['Length'], pl.UInt16)
+        self.assertEqual(result['Length'].to_list(), [100, None, 300, None])
+        self.assertEqual(result['HGNC_symbol'].to_list(), ['A', '', 'NA', 'D'])
+        self.assertEqual(result['HGNC_symbol'].null_count(), 0)
+
+    def test_empty_field_in_float_column_with_null_values_kept(self):
+        df = pl.DataFrame({
+            'label': ['x', '', 'z'],
+            'value': ['1.5', '', '3.5'],
+        })
+        xz_path = Path(self._tmpdir.name) / 'floats.tsv.xz'
+        with lzma.open(xz_path, 'wb') as fh:
+            fh.write(df.write_csv(separator='\t').encode())
+        out_path = Path(self._tmpdir.name) / 'floats.parquet'
+
+        IO.convert_xz_to_parquet(
+            xz_path, out_path, separator='\t',
+            schema_overrides={'label': pl.Utf8, 'value': pl.Float64},
+            null_values=[],
+        )
+        result = pl.read_parquet(out_path)
+        self.assertEqual(result['value'].to_list(), [1.5, None, 3.5])
+        self.assertEqual(result['label'].to_list(), ['x', '', 'z'])
+
     def test_legitimately_quoted_multiline_field_is_reconstructed_not_split(self):
         text = (
             'connectivity\tvalue\n'
@@ -476,6 +520,38 @@ class TestConvertXzToParquetDispatch(unittest.TestCase):
         result = pl.read_parquet(self.out_path)
         self.assertEqual(result.height, 20)
         self.assertEqual(result.columns, ['connectivity', 'value'])
+
+
+class TestNaValuesByColumn(unittest.TestCase):
+    """_na_values_by_column makes '' null in numeric columns only."""
+
+    def test_returns_the_list_unchanged_when_it_already_covers_empty(self):
+        na_values = ['', 'NA']
+        result = IO._na_values_by_column(['a', 'b'], na_values, {'a': 'Int64'})
+        self.assertIs(result, na_values)
+
+    def test_returns_the_list_unchanged_without_a_non_text_column(self):
+        na_values = ['NA']
+        result = IO._na_values_by_column(['a', 'b'], na_values, {'a': 'string'})
+        self.assertIs(result, na_values)
+
+    def test_returns_the_list_unchanged_when_the_file_lacks_the_numeric_column(self):
+        # A file may lack some schema columns
+        na_values = ['NA']
+        result = IO._na_values_by_column(['a'], na_values, {'missing': 'Int64'})
+        self.assertIs(result, na_values)
+
+    def test_adds_empty_to_non_text_columns_only(self):
+        result = IO._na_values_by_column(
+            ['text', 'count', 'flag', 'unlisted'], ['NA'],
+            {'text': 'string', 'count': 'Int64', 'flag': 'boolean'},
+        )
+        # Every column is named, as keep_default_na=False
+        self.assertEqual(sorted(result), ['count', 'flag', 'text', 'unlisted'])
+        self.assertEqual(result['text'], ['NA'])
+        self.assertEqual(result['unlisted'], ['NA'])
+        self.assertEqual(result['count'], ['NA', ''])
+        self.assertEqual(result['flag'], ['NA', ''])
 
 
 class TestConvertSdToParquet(unittest.TestCase):
