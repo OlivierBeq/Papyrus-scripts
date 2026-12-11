@@ -381,6 +381,31 @@ class _ReaderOfflineTests:
         with self.assertRaises(ValueError):
             reader.read_protein_descriptors(desc_type='not_a_real_type', version=VERSION, source_path=self.ROOT)
 
+    def test_protein_descriptors_invalid_type_raises_before_touching_the_data(self):
+        # A bad name must be told apart from a missing file.
+        with self.assertRaises(ValueError):
+            reader.read_protein_descriptors(
+                desc_type='not_a_real_type', version=VERSION, source_path='/nonexistent/root',
+            )
+
+    def test_validate_protein_descriptor_type_accepts_what_can_be_read(self):
+        for desc_type in ('unirep', 'custom', self._mock_prodec_transform(), Mock(spec=Descriptor)):
+            with self.subTest(desc_type=desc_type):
+                self.assertIsNone(reader.validate_protein_descriptor_type(desc_type))
+
+    def test_validate_protein_descriptor_type_rejects_unknown_names(self):
+        for desc_type in ('propdec', 'mold2', '', None, 42):
+            with self.subTest(desc_type=desc_type):
+                with self.assertRaises(ValueError) as ctx:
+                    reader.validate_protein_descriptor_type(desc_type)
+                self.assertIn(repr(desc_type), str(ctx.exception))
+
+    def test_validate_protein_descriptor_type_explains_prodec(self):
+        # 'prodec' is a download_papyrus name, so it is explained
+        with self.assertRaises(ValueError) as ctx:
+            reader.validate_protein_descriptor_type('prodec')
+        self.assertIn('ProDEC Descriptor or Transform', str(ctx.exception))
+
     def test_protein_descriptors_custom_ids_filter(self):
         with tempfile.TemporaryDirectory() as d:
             custom_path = Path(d) / 'custom.tsv'

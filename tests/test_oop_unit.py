@@ -1453,6 +1453,67 @@ class TestPapyrusProteinSetAndPDBProteinSet(unittest.TestCase):
         self.assertIsNone(mock_consume.call_args.kwargs['total'])  # num_rows None -> _num_chunks None
 
 
+class TestProteinDescriptorsDoNotLoopOnABadType(unittest.TestCase):
+
+    def _protein_set(self):
+        params = dict(
+            version=IO.PapyrusVersion(version='2024.09.2'), is3d=False, plusplus=True,
+            chunksize=None, source_path=None, download_progress=False,
+            keep_original_files=False, disk_margin=0.10,
+        )
+        return PapyrusProteinSet(
+            pl.DataFrame({'target_id': ['P1']}), params, num_proteins=1,
+        )
+
+    def test_unknown_descriptor_raises_without_downloading_anything(self):
+        with patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download:
+            with self.assertRaises(ValueError) as ctx:
+                self._protein_set().protein_descriptors('propdec')
+        mock_download.assert_not_called()
+        self.assertIn('propdec', str(ctx.exception))
+
+    def test_prodec_string_is_rejected_with_an_explanation(self):
+        # Papyrus hosts ProDEC descriptors, but they cannot be read back
+        with patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download:
+            with self.assertRaises(ValueError) as ctx:
+                self._protein_set().protein_descriptors('prodec')
+        mock_download.assert_not_called()
+        self.assertIn('ProDEC Descriptor or Transform', str(ctx.exception))
+
+    def test_a_missing_file_is_downloaded_once_and_the_error_then_propagates(self):
+        with (
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            patch('src.papyrus_scripts.oop.reader.read_protein_descriptors',
+                  side_effect=FileNotFoundError('no unirep file')) as mock_read,
+        ):
+            with self.assertRaises(FileNotFoundError):
+                self._protein_set().protein_descriptors('unirep')
+        self.assertEqual(mock_download.call_count, 1)
+        self.assertEqual(mock_read.call_count, 2)
+
+    def test_a_download_that_fixes_the_read_returns_the_descriptors(self):
+        expected = pl.DataFrame({'target_id': ['P1'], 'UniRep_1': [0.5]})
+        with (
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            patch('src.papyrus_scripts.oop.reader.read_protein_descriptors',
+                  side_effect=[FileNotFoundError('not yet'), expected]),
+        ):
+            result = self._protein_set().protein_descriptors('unirep')
+        self.assertIs(result, expected)
+        self.assertEqual(mock_download.call_count, 1)
+
+    def test_a_readable_descriptor_is_not_downloaded_at_all(self):
+        expected = pl.DataFrame({'target_id': ['P1'], 'UniRep_1': [0.5]})
+        with (
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            patch('src.papyrus_scripts.oop.reader.read_protein_descriptors',
+                  return_value=expected),
+        ):
+            result = self._protein_set().protein_descriptors('unirep')
+        self.assertIs(result, expected)
+        mock_download.assert_not_called()
+
+
 class TestPapyrusDatasetVersions(unittest.TestCase):
     """versions() maps each version to whether it is downloaded."""
 

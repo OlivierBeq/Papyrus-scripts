@@ -1576,7 +1576,10 @@ class ProteinSet(ABC):
         :param progress: show progress while aggregating
         :param custom_descriptor_path: path to the custom TSV descriptor
             file; required (and only used) when *desc_type* is ``'custom'``
+        :raises ValueError: if *desc_type* is invalid
         """
+        # Fail early: a download cannot fix an invalid descriptor type
+        reader.validate_protein_descriptor_type(desc_type)
         self.data = self.aggregate(progress)
         ids = self.data['target_id'].unique().to_list()
         if desc_type == 'custom':
@@ -1588,16 +1591,17 @@ class ProteinSet(ABC):
                 ids=ids,
                 verbose=progress,
             )
+        read_kwargs = dict(
+            desc_type=desc_type,
+            version=self.papyrus_params['version'],
+            chunksize=self.papyrus_params['chunksize'],
+            source_path=self.papyrus_params['source_path'],
+            ids=ids,
+            verbose=progress,
+            keep_original_files=self.papyrus_params['keep_original_files'],
+        )
         try:
-            return reader.read_protein_descriptors(
-                desc_type=desc_type,
-                version=self.papyrus_params['version'],
-                chunksize=self.papyrus_params['chunksize'],
-                source_path=self.papyrus_params['source_path'],
-                ids=ids,
-                verbose=progress,
-                keep_original_files=self.papyrus_params['keep_original_files'],
-            )
+            return reader.read_protein_descriptors(**read_kwargs)
         except _NOT_AVAILABLE_LOCALLY:
             download.download_papyrus(
                 outdir=self.papyrus_params['source_path'],
@@ -1614,7 +1618,8 @@ class ProteinSet(ABC):
                 disk_margin=self.papyrus_params['disk_margin'],
                 keep_xz=self.papyrus_params['keep_original_files'],
             )
-            return self.protein_descriptors(desc_type, progress)
+            # Retry the read only once, to avoid a download loop
+            return reader.read_protein_descriptors(**read_kwargs)
 
 
 class PapyrusProteinSet(ProteinSet):

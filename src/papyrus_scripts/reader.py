@@ -284,6 +284,32 @@ def read_molecular_descriptors(
     return joined if lazy else joined.collect(engine='streaming')
 
 
+#: Valid desc_type names of read_protein_descriptors
+PROTEIN_DESCRIPTOR_TYPES: frozenset[str] = frozenset({'unirep', 'custom'})
+
+
+def validate_protein_descriptor_type(desc_type: str | Descriptor | Transform) -> None:
+    """Raise unless :func:`read_protein_descriptors` can read *desc_type*.
+
+    :param desc_type: the value to check
+    :raises ValueError: if *desc_type* is invalid
+    """
+    if isinstance(desc_type, (Descriptor, Transform)):
+        return
+    if isinstance(desc_type, str) and desc_type in PROTEIN_DESCRIPTOR_TYPES:
+        return
+    hint = ''
+    if isinstance(desc_type, str) and desc_type.lower() == 'prodec':
+        hint = (
+            " Papyrus' precomputed ProDEC descriptors are not read back: pass a "
+            'ProDEC Descriptor or Transform to compute them from the sequences.'
+        )
+    raise ValueError(
+        f'desc_type must be one of {sorted(PROTEIN_DESCRIPTOR_TYPES)}, or a ProDEC '
+        f'Descriptor/Transform, got {desc_type!r}.{hint}',
+    )
+
+
 def read_protein_descriptors(
     desc_type: str | Descriptor | Transform = 'unirep',
     version: VersionArg = 'latest',
@@ -308,7 +334,9 @@ def read_protein_descriptors(
     :param keep_original_files: keep ``.tsv.xz`` original(s) after conversion;
         ignored for ``desc_type='custom'``
     :param kwargs: extra keyword arguments forwarded to ProDEC ``pandas_get``
+    :raises ValueError: if *desc_type* is invalid
     """
+    validate_protein_descriptor_type(desc_type)
     if desc_type == 'custom':
         if source_path is None or not Path(source_path).is_file():
             raise ValueError(
@@ -362,9 +390,9 @@ def read_protein_descriptors(
             keep_original_files=keep_original_files,
         )
 
-    raise ValueError(
-        f'desc_type must be "unirep", "custom", or a ProDEC Descriptor/Transform, '
-        f'got {desc_type!r}',
+    # Unreachable
+    raise ValueError(  # pragma: no cover
+        f'No reader for protein descriptor type {desc_type!r}',
     )
 
 
