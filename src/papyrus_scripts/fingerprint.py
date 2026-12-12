@@ -350,3 +350,6 @@ def get_fp_from_name(fp_name: str, **kwargs: Any) -> Fingerprint:
     if fp_name not in fps.keys():
         raise ValueError(f'Fingerprint {fp_name!r} not available')
     return fps[fp_name](**kwargs)
+
+
+Fingerprint.from_name = get_fp_from_name
