@@ -7,12 +7,19 @@ directory is redirected to a temporary folder, and offline fixture files
 (the ones shipped with the package) are used for version/alias resolution.
 """
 
+import ctypes
 import gzip
 import io
 import json
 import lzma
 import os
+import shutil
+import signal
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 import warnings
 from pathlib import Path
@@ -1190,12 +1197,20 @@ class TestDiskSpace(unittest.TestCase):
             self.assertGreater(IO.get_disk_space(d), 0)
 
     def test_enough_disk_space_true_for_tiny_requirement(self):
-        with tempfile.TemporaryDirectory() as d:
-            self.assertTrue(IO.enough_disk_space(d, required=1))
+        # Faked: on a nearly full disk even a tiny request is refused.
+        usage = shutil._ntuple_diskusage(total=1000, used=100, free=900)
+        with mock.patch.object(IO.shutil, 'disk_usage', return_value=usage):
+            self.assertTrue(IO.enough_disk_space('ignored', required=1))
 
     def test_enough_disk_space_false_for_huge_requirement(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertFalse(IO.enough_disk_space(d, required=10 ** 18))
+
+    def test_enough_disk_space_false_when_only_the_margin_would_be_left(self):
+        usage = shutil._ntuple_diskusage(total=1000, used=850, free=150)
+        with mock.patch.object(IO.shutil, 'disk_usage', return_value=usage):
+            # 150 free - 60 needed = 90, under the 10% of 1000 kept spare.
+            self.assertFalse(IO.enough_disk_space('ignored', required=60))
 
 
 class TestHttpSessionHelpers(unittest.TestCase):
@@ -1896,6 +1911,291 @@ class TestConvertGzToXz(unittest.TestCase):
                 IO.convert_gz_to_xz(src, dst)
         self.assertFalse(dst.exists())
         self.assertEqual(list(Path(self._tmpdir.name).glob('*.converting')), [])
+
+
+class TestEveryLongConversionStopsCleanlyOnCtrlC(unittest.TestCase):
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmpdir = Path(self._tmpdir.name)
+
+    def _leftovers(self):
+        return sorted(p.name for p in self.tmpdir.iterdir()
+                      if p.name.endswith(('.converting', '.decompressing', '.downloading')))
+
+    def _xz(self, name: str, payload: bytes) -> Path:
+        path = self.tmpdir / name
+        with lzma.open(path, 'wb') as fh:
+            fh.write(payload)
+        return path
+
+    def test_convert_xz_to_parquet_leaves_nothing_behind(self):
+        src = self._xz('in.tsv.xz', b'a\tb\n1\t2\n3\t4\n')
+        out = self.tmpdir / 'out.parquet'
+        with mock.patch.object(IO.pq, 'ParquetWriter', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                IO.convert_xz_to_parquet(src, out, progress=False)
+        self.assertFalse(out.exists())
+        self.assertEqual(self._leftovers(), [])
+
+    def test_convert_sd_to_parquet_leaves_nothing_behind(self):
+        mol = Chem.MolFromSmiles('CCO')
+        plain = self.tmpdir / 'mols.sd'
+        with Chem.SDWriter(str(plain)) as writer:
+            writer.write(mol)
+        src = self._xz('mols.sd.xz', plain.read_bytes())
+        plain.unlink()
+        out = self.tmpdir / 'mols.sd.parquet'
+        with mock.patch.object(IO.pq, 'ParquetWriter', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                IO.convert_sd_to_parquet(src, out, progress=False)
+        self.assertFalse(out.exists())
+        self.assertEqual(self._leftovers(), [])
+
+    def test_convert_gz_to_xz_leaves_nothing_behind(self):
+        src = self.tmpdir / 'in.tsv.gz'
+        with gzip.open(src, 'wb') as fh:
+            fh.write(b'hello')
+        out = self.tmpdir / 'out.tsv.xz'
+        with mock.patch.object(IO.lzma, 'open', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                IO.convert_gz_to_xz(src, out)
+        self.assertFalse(out.exists())
+        self.assertEqual(self._leftovers(), [])
+
+    def test_convert_xz_to_gz_leaves_nothing_behind(self):
+        src = self._xz('in2.tsv.xz', b'hello')
+        out = self.tmpdir / 'out2.tsv.gz'
+        with mock.patch.object(IO.gzip, 'open', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                IO.convert_xz_to_gz(src, out)
+        self.assertFalse(out.exists())
+        self.assertEqual(self._leftovers(), [])
+
+
+class TestInterruptWatcher(unittest.TestCase):
+    """InterruptWatcher turns a recorded Ctrl-C into a KeyboardInterrupt."""
+
+    def test_check_does_nothing_until_a_press_is_recorded(self):
+        watcher = IO.InterruptWatcher()
+        self.assertFalse(watcher.requested)
+        for _ in range(3):
+            watcher.check()  # must not raise
+
+    def test_check_raises_after_a_press(self):
+        watcher = IO.InterruptWatcher()
+        watcher.request()
+        self.assertTrue(watcher.requested)
+        with self.assertRaises(KeyboardInterrupt):
+            watcher.check()
+
+    def test_a_press_is_reported_once(self):
+        # A caller that catches it can carry on
+        watcher = IO.InterruptWatcher()
+        watcher.request()
+        with self.assertRaises(KeyboardInterrupt):
+            watcher.check()
+        self.assertFalse(watcher.requested)
+        watcher.check()
+
+    def test_a_press_recorded_from_another_thread_is_seen(self):
+        # The console handler runs on a thread Windows creates, not ours.
+        watcher = IO.InterruptWatcher()
+        thread = threading.Thread(target=watcher.request)
+        thread.start()
+        thread.join()
+        with self.assertRaises(KeyboardInterrupt):
+            watcher.check()
+
+
+class TestRearmPythonInterrupt(unittest.TestCase):
+    """rearm_python_interrupt puts Python's Ctrl-C handler back in place."""
+
+    def test_reinstalls_the_handler_python_believes_is_set(self):
+        installed = []
+        handler = signal.getsignal(signal.SIGINT)
+        with mock.patch.object(IO.signal, 'signal',
+                               side_effect=lambda num, h: installed.append((num, h))):
+            IO.rearm_python_interrupt()
+        self.assertEqual(installed, [(signal.SIGINT, handler)])
+
+    def test_leaves_a_non_python_handler_alone(self):
+        # SIG_DFL/SIG_IGN are not Python handlers
+        with mock.patch.object(IO.signal, 'getsignal', return_value=signal.SIG_DFL):
+            with mock.patch.object(IO.signal, 'signal') as mock_signal:
+                IO.rearm_python_interrupt()
+        mock_signal.assert_not_called()
+
+    def test_off_the_main_thread_it_is_a_no_op(self):
+        # signal.signal() raises ValueError off the main thread.
+        failures = []
+
+        def run():
+            try:
+                IO.rearm_python_interrupt()
+            except BaseException as exc:  # noqa: BLE001 - the point of the test
+                failures.append(exc)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+        self.assertEqual(failures, [])
+
+    def test_survives_a_platform_without_signal_support(self):
+        with mock.patch.object(IO.signal, 'getsignal', side_effect=OSError('no signals')):
+            IO.rearm_python_interrupt()  # must not raise
+
+
+class TestWatchForInterrupt(unittest.TestCase):
+    """watch_for_interrupt listens for Ctrl-C below the signal RDKit takes."""
+
+    def test_yields_a_watcher_that_starts_quiet(self):
+        with IO.watch_for_interrupt() as interrupted:
+            self.assertIsInstance(interrupted, IO.InterruptWatcher)
+            interrupted.check()  # must not raise
+
+    def test_rearms_pythons_handler_on_the_way_out(self):
+        with mock.patch.object(IO, 'rearm_python_interrupt') as mock_rearm:
+            with IO.watch_for_interrupt():
+                mock_rearm.assert_not_called()
+        mock_rearm.assert_called_once_with()
+
+    def test_rearms_pythons_handler_even_when_the_body_raises(self):
+        with mock.patch.object(IO, 'rearm_python_interrupt') as mock_rearm:
+            with self.assertRaises(KeyboardInterrupt):
+                with IO.watch_for_interrupt() as interrupted:
+                    interrupted.request()
+                    interrupted.check()
+        mock_rearm.assert_called_once_with()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'console handlers are Windows-only')
+    def test_the_console_handler_is_removed_afterwards(self):
+        registered = []
+        real_windll = ctypes.WinDLL
+
+        class FakeKernel32:
+            SetConsoleCtrlHandler = None
+
+        def fake_windll(name, **kwargs):
+            if name != 'kernel32':
+                return real_windll(name, **kwargs)
+            fake = FakeKernel32()
+
+            def set_handler(callback, add):
+                registered.append(bool(add))
+                return 1
+
+            fake.SetConsoleCtrlHandler = mock.MagicMock(side_effect=set_handler)
+            return fake
+
+        with mock.patch.object(IO.ctypes, 'WinDLL', side_effect=fake_windll):
+            with IO.watch_for_interrupt():
+                self.assertEqual(registered, [True])
+        self.assertEqual(registered, [True, False])
+
+    @unittest.skipUnless(sys.platform == 'win32', 'console handlers are Windows-only')
+    def test_a_process_without_a_console_still_gets_a_watcher(self):
+        # SetConsoleCtrlHandler fails in a GUI process or a service.
+        class FakeKernel32:
+            SetConsoleCtrlHandler = None
+
+        real_windll = ctypes.WinDLL
+
+        def fake_windll(name, **kwargs):
+            if name != 'kernel32':
+                return real_windll(name, **kwargs)
+            fake = FakeKernel32()
+            fake.SetConsoleCtrlHandler = mock.MagicMock(return_value=0)
+            return fake
+
+        with mock.patch.object(IO.ctypes, 'WinDLL', side_effect=fake_windll):
+            with IO.watch_for_interrupt() as interrupted:
+                interrupted.check()  # must not raise
+                self.assertIsInstance(interrupted, IO.InterruptWatcher)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'the hijack this works around is Windows-only')
+    def test_a_real_ctrl_c_is_caught_while_rdkit_holds_the_signal(self):
+        # RDKit's pattern fingerprinting swallows SIGINT; run in a child process.
+        result = _run_ctrl_c_child(_CTRL_C_RDKIT_CHILD)
+        self.assertIn('WATCHER FIRED', result, result)
+        self.assertNotIn('NEVER ARRIVED', result, result)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'the hijack this works around is Windows-only')
+    def test_rdkit_leaves_the_session_deaf_without_the_guard(self):
+        # Fails once RDKit stops taking the signal, so the guard can go.
+        result = _run_ctrl_c_child(_CTRL_C_RDKIT_CHILD, guarded=False)
+        self.assertIn('NEVER ARRIVED', result, result)
+
+
+#: Fingerprints in a loop and reports whether Ctrl-C reached it
+_CTRL_C_RDKIT_CHILD = '''
+import ctypes, os, sys, time
+sys.path.insert(0, {repo!r})
+# The parent starts us in a new process group, where Ctrl-C is off by
+# default; re-enable it so the event behaves like one typed at a console.
+ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
+
+from rdkit import Chem
+from rdkit.Chem.rdSubstructLibrary import (
+    CachedSmilesMolHolder, PatternHolder, SubstructLibrary)
+from src.papyrus_scripts.utils.IO import watch_for_interrupt
+
+GUARDED = {guarded!r}
+lib = SubstructLibrary(CachedSmilesMolHolder(), PatternHolder(2048))
+mol = Chem.MolFromSmiles('CC(=O)Oc1ccccc1C(=O)O')
+lib.AddMol(mol)          # hand RDKit the signal before the parent presses
+print('READY', flush=True)
+
+deadline = time.monotonic() + 8
+try:
+    with watch_for_interrupt() as interrupted:
+        while time.monotonic() < deadline:
+            if GUARDED:
+                interrupted.check()
+            lib.AddMol(mol)
+    print('NEVER ARRIVED', flush=True)
+except KeyboardInterrupt:
+    print('WATCHER FIRED', flush=True)
+'''
+
+
+def _run_ctrl_c_child(source: str, guarded: bool = True, timeout: float = 60.0) -> str:
+    """Run *source* in a child process, send it a real Ctrl-C, return its output."""
+    repo = str(Path(__file__).resolve().parents[1])
+    with tempfile.TemporaryDirectory() as tmpdir:
+        script = Path(tmpdir) / 'ctrl_c_child.py'
+        script.write_text(source.format(repo=repo, guarded=guarded), encoding='utf-8')
+        out_path = Path(tmpdir) / 'out.txt'
+        with open(out_path, 'w', encoding='utf-8') as out:
+            proc = subprocess.Popen(
+                [sys.executable, str(script)], cwd=repo, stdout=out,
+                stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+            # Wait for the child's loop
+            started = time.monotonic()
+            while time.monotonic() - started < 30:
+                if 'READY' in out_path.read_text(encoding='utf-8', errors='replace'):
+                    break
+                time.sleep(0.1)
+            time.sleep(0.5)
+            sent = ctypes.windll.kernel32.GenerateConsoleCtrlEvent(
+                signal.CTRL_C_EVENT, proc.pid,
+            )
+            if not sent:
+                # No console, e.g. on some CI hosts
+                proc.kill()
+                proc.wait()
+                raise unittest.SkipTest('this process has no console to send Ctrl-C from')
+            try:
+                proc.wait(timeout=timeout)
+                note = ''
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                note = '\n[child had to be killed]'
+        return out_path.read_text(encoding='utf-8', errors='replace') + note
 
 
 if __name__ == '__main__':

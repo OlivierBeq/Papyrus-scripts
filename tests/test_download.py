@@ -28,6 +28,7 @@ import requests
 from src.papyrus_scripts import download
 
 _CPU_COUNT_PATCH = None
+_DISK_SPACE_PATCH = None
 
 #: Unpatched usable_cpu_count
 _REAL_USABLE_CPU_COUNT = download.usable_cpu_count
@@ -35,14 +36,18 @@ _REAL_USABLE_CPU_COUNT = download.usable_cpu_count
 
 def setUpModule():
     """Pin the core count so the converter process is used."""
-    global _CPU_COUNT_PATCH
+    global _CPU_COUNT_PATCH, _DISK_SPACE_PATCH
     _CPU_COUNT_PATCH = patch('src.papyrus_scripts.download.usable_cpu_count', return_value=2)
     _CPU_COUNT_PATCH.start()
+    # The real check may prompt with input()
+    _DISK_SPACE_PATCH = patch('src.papyrus_scripts.download.enough_disk_space', return_value=True)
+    _DISK_SPACE_PATCH.start()
 
 
 def tearDownModule():
-    if _CPU_COUNT_PATCH is not None:
-        _CPU_COUNT_PATCH.stop()
+    for p in (_CPU_COUNT_PATCH, _DISK_SPACE_PATCH):
+        if p is not None:
+            p.stop()
 
 
 def make_version(key):
@@ -2517,6 +2522,21 @@ class TestDownloadPapyrusFailureDuringDownloadCleansUpConverter(unittest.TestCas
 
     def test_exception_propagates_after_signalling_the_converter_to_stop(self):
         with self.assertRaises(ConnectionError):
+            download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
+        task_queue = self._queues_created[0]
+        self.assertIs(task_queue.items[-1], download._CONVERSION_DONE)
+
+    def test_ctrl_c_mid_download_stops_the_converter_too(self):
+        # KeyboardInterrupt is not an Exception, so cleanup must handle it too.
+        original = self.mocks['new_session'].return_value.get.side_effect
+
+        def interrupt(url, **kwargs):
+            if url == 'u:proteins':
+                raise KeyboardInterrupt
+            return original(url, **kwargs)
+
+        self.mocks['new_session'].return_value.get.side_effect = interrupt
+        with self.assertRaises(KeyboardInterrupt):
             download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
         task_queue = self._queues_created[0]
         self.assertIs(task_queue.items[-1], download._CONVERSION_DONE)

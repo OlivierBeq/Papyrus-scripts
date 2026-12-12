@@ -10,7 +10,10 @@ explicitly patch its HAS_* flag rather than rely on ambient absence, since
 these must pass regardless of what's actually installed.
 """
 
+import ast
+import contextlib
 import itertools
+import multiprocessing
 import queue
 import shutil
 import tempfile
@@ -45,6 +48,7 @@ from src.papyrus_scripts.subsim_search import (
     _serialize_substruct_lib,
     _validate_fingerprints,
 )
+from src.papyrus_scripts.utils import IO
 from src.papyrus_scripts.utils.IO import PBAR_NCOLS
 
 
@@ -1895,6 +1899,195 @@ class TestSortDbFileCleansUpAfterItself(unittest.TestCase):
         ss.sort_db_file(self.path)
         self.assertFalse(stale.exists())
         self.assertTrue(self.path.is_file())
+
+
+class _FiringWatcher(IO.InterruptWatcher):
+    """A watcher that reports a Ctrl-C once it has been checked *after* times."""
+
+    def __init__(self, after: int = 1):
+        super().__init__()
+        self.after = after
+        self.checks = 0
+
+    def check(self) -> None:
+        self.checks += 1
+        if self.checks >= self.after:
+            self.request()
+        super().check()
+
+
+@contextlib.contextmanager
+def press_ctrl_c_after(checks: int = 1, module=ss):
+    """Make *module*'s next guarded task see a Ctrl-C after *checks* checks."""
+    watcher = _FiringWatcher(after=checks)
+
+    @contextlib.contextmanager
+    def fake_watch():
+        yield watcher
+
+    with patch.object(module, 'watch_for_interrupt', fake_watch):
+        yield watcher
+
+
+@unittest.skipUnless(HAS_TABLES, 'requires tables')
+class TestEveryLongTaskStopsOnCtrlC(unittest.TestCase):
+    """RDKit swallows SIGINT, so long loops must poll the watcher."""
+
+    SMILES = ['CCO', 'c1ccccc1', 'c1ccccc1O', 'CC(=O)O', 'CC(=O)Oc1ccccc1C(=O)O',
+              'CCCCN', 'c1ccncc1', 'CC(C)Cc1ccc(cc1)C(C)C(=O)O']
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.sd_file = self.tmpdir / 'molecules.sd'
+        with Chem.SDWriter(str(self.sd_file)) as writer:
+            for i, smi in enumerate(self.SMILES):
+                mol = Chem.MolFromSmiles(smi)
+                mol.SetProp('connectivity', f'CONN{i}')
+                writer.write(mol)
+
+    def _build(self, name='db.h5', **kwargs):
+        h5_file = self.tmpdir / name
+        FPSubSim2().create(
+            sd_file=self.sd_file, outfile=h5_file,
+            fingerprint=[MorganFingerprint(nBits=128)],
+            progress=False, njobs=1, n_shards=2, **kwargs,
+        )
+        return h5_file
+
+    def _leftovers(self):
+        return sorted(p.name for p in self.tmpdir.iterdir()
+                      if '.building' in p.name or '.sorting' in p.name)
+
+    def test_single_process_build_stops(self):
+        h5_file = self.tmpdir / 'interrupted.h5'
+        with press_ctrl_c_after(3) as watcher:
+            with self.assertRaises(KeyboardInterrupt):
+                FPSubSim2().create(
+                    sd_file=self.sd_file, outfile=h5_file,
+                    fingerprint=[MorganFingerprint(nBits=128)],
+                    progress=False, njobs=1, n_shards=2,
+                )
+        self.assertEqual(watcher.checks, 3)  # stopped mid-loop, not at the end
+        self.assertFalse(h5_file.exists())
+        self.assertEqual(self._leftovers(), [])
+
+    def test_parallel_build_stops(self):
+        # progress=True makes the parent poll its children
+        h5_file = self.tmpdir / 'interrupted_parallel.h5'
+        with press_ctrl_c_after(1):
+            with self.assertRaises(KeyboardInterrupt):
+                FPSubSim2().create(
+                    sd_file=self.sd_file, outfile=h5_file,
+                    fingerprint=[MorganFingerprint(nBits=128)],
+                    progress=True, njobs=2,  # shard count follows njobs here
+                )
+        self.assertFalse(h5_file.exists())
+        self.assertEqual(self._leftovers(), [])
+        self.assertEqual(multiprocessing.active_children(), [])
+
+    def test_sort_db_file_stops(self):
+        h5_file = self._build('to_sort.h5')
+        before = h5_file.stat().st_size
+        with press_ctrl_c_after(1):
+            with self.assertRaises(KeyboardInterrupt):
+                ss.sort_db_file(h5_file)
+        # An interrupted sort leaves the original untouched.
+        self.assertEqual(h5_file.stat().st_size, before)
+        self.assertEqual(self._leftovers(), [])
+
+    def test_add_molecules_stops(self):
+        h5_file = self._build('to_extend.h5')
+        engine = FPSubSim2()
+        engine.load(h5_file)
+        with press_ctrl_c_after(2):
+            with self.assertRaises(KeyboardInterrupt):
+                engine.add_molecules(papyrus_sd_file=self.sd_file, progress=False)
+
+    def test_sharded_substructure_search_stops(self):
+        h5_file = self._build('to_search.h5')
+        engine = FPSubSim2()
+        engine.load(h5_file)
+        lib = engine.get_substructure_lib()
+        with press_ctrl_c_after(1):
+            with self.assertRaises(KeyboardInterrupt):
+                lib.GetMatches('c1ccccc1', parallel=False)
+
+    def test_an_uninterrupted_build_is_unaffected(self):
+        h5_file = self._build('untouched.h5')
+        self.assertTrue(h5_file.is_file())
+        self.assertEqual(self._leftovers(), [])
+
+
+@unittest.skipUnless(HAS_TABLES, 'requires tables')
+class TestSubstructureSearchGivesTheSignalBack(unittest.TestCase):
+    """Matching takes SIGINT from Python; it must be given back afterwards."""
+
+    def _lib(self):
+        lib = ss.PapyrusSubstructureLibrary.__new__(ss.PapyrusSubstructureLibrary)
+        lib.fp_filename = 'unused.h5'
+        lib.mol_ids = None
+        return lib
+
+    def test_the_signal_is_rearmed_after_a_search(self):
+        lib = self._lib()
+        with patch.object(ss, 'rearm_python_interrupt') as mock_rearm:
+            with patch.object(ss.SubstructLibrary, 'GetMatches', return_value=[]):
+                with patch.object(ss.PapyrusSubstructureLibrary, '__len__', return_value=1):
+                    lib.GetMatches('c1ccccc1')
+        mock_rearm.assert_called_once_with()
+
+    def test_the_signal_is_rearmed_even_when_the_search_fails(self):
+        lib = self._lib()
+        with patch.object(ss, 'rearm_python_interrupt') as mock_rearm:
+            with patch.object(ss.SubstructLibrary, 'GetMatches', side_effect=RuntimeError('boom')):
+                with patch.object(ss.PapyrusSubstructureLibrary, '__len__', return_value=1):
+                    with self.assertRaises(RuntimeError):
+                        lib.GetMatches('c1ccccc1')
+        mock_rearm.assert_called_once_with()
+
+
+class TestEveryRdkitLoopAsksAboutCtrlC(unittest.TestCase):
+    """Every AddMol loop checks the watcher."""
+
+    @staticmethod
+    def _enclosing_loops(tree, node):
+        """Return the for/while statements containing *node*, outermost first."""
+        loops = []
+        for parent in ast.walk(tree):
+            if not isinstance(parent, (ast.For, ast.While)):
+                continue
+            if any(child is node for child in ast.walk(parent)):
+                loops.append(parent)
+        return loops
+
+    def test_addmol_loops_check_the_watcher(self):
+        source = Path(ss.__file__).read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        unguarded = []
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == 'AddMol'):
+                continue
+            loops = self._enclosing_loops(tree, node)
+            if not loops:
+                continue
+            checks = [
+                call for loop in loops for call in ast.walk(loop)
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and call.func.attr == 'check'
+            ]
+            if not checks:
+                unguarded.append(node.lineno)
+        # Worker processes are exempt: the parent terminates them.
+        worker_lines = {
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name.endswith('worker_process')
+            for node in ast.walk(node) if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute) and node.func.attr == 'AddMol'
+        }
+        self.assertEqual([line for line in unguarded if line not in worker_lines], [])
 
 
 if __name__ == '__main__':

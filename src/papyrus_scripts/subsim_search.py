@@ -83,6 +83,7 @@ from .utils.IO import (
     get_num_rows_in_file,
     locate_file,
     notebook_safe_ncols,
+    rearm_python_interrupt,
     replace_with_retry,
     watch_for_interrupt,
 )
@@ -865,6 +866,14 @@ class FPSubSim2:
             total=total, smoothing=0.0, desc='🔍 Building FPSubSim2 database',
             ncols=notebook_safe_ncols(PBAR_NCOLS),
         ) if progress else None
+        def _wait_for(children: list, interrupted) -> None:
+            """Poll *children* while updating the bar, so a Ctrl-C is noticed."""
+            remaining = list(children)
+            while remaining:
+                interrupted.check()
+                _pump_progress_queue(progress_queue, pbar)
+                remaining = [p for p in remaining if p.is_alive()]
+
         try:
             if reader is not None:
                 reader.start()
@@ -873,29 +882,21 @@ class FPSubSim2:
             for w in workers:
                 w.start()
 
-            if progress_queue is not None:
-                # Poll instead of blocking join() so the bar updates live.
-                remaining = list(wait_first)
-                with watch_for_interrupt() as interrupted:
-                    while remaining:
-                        # Unwind on Ctrl-C rather than wait on the children
-                        interrupted.check()
-                        _pump_progress_queue(progress_queue, pbar)
-                        remaining = [p for p in remaining if p.is_alive()]
-            for p in wait_first:
-                p.join()
+            with watch_for_interrupt() as interrupted:
+                if progress_queue is not None:
+                    _wait_for(wait_first, interrupted)
+                for p in wait_first:
+                    p.join()
 
-            fp_output_queue.put('STOP')
+                fp_output_queue.put('STOP')
 
-            if progress_queue is not None:
-                with watch_for_interrupt() as interrupted:
-                    while fp_writer.is_alive():
-                        interrupted.check()
-                        _pump_progress_queue(progress_queue, pbar)
-            fp_writer.join()
-            if progress_queue is not None:
-                _pump_progress_queue(progress_queue, pbar, timeout=0.0)  # catch any late-arriving count
-            subst_writer.join()
+                if progress_queue is not None:
+                    _wait_for([fp_writer], interrupted)
+                    fp_writer.join()
+                    _pump_progress_queue(progress_queue, pbar, timeout=0.0)  # catch any late-arriving count
+                else:
+                    fp_writer.join()
+                subst_writer.join()
         finally:
             # No-op on the happy path; on exception, terminates whatever's
             # still alive (including a subst_writer stuck in .wait()).
@@ -1874,15 +1875,19 @@ class PapyrusSubstructureLibrary(_MappingMixin, SubstructLibrary):
             })
         if isinstance(query, str):
             query = load_molecule(query)
-        raw_ids = list(super().GetMatches(
-            query=query,
-            recursionPossible=recursionPossible,
-            useChirality=useChirality,
-            useQueryQueryMatches=useQueryQueryMatches,
-            numThreads=numThreads,
-            maxResults=maxResults,
-        ),
-        )
+        try:
+            raw_ids = list(super().GetMatches(
+                query=query,
+                recursionPossible=recursionPossible,
+                useChirality=useChirality,
+                useQueryQueryMatches=useQueryQueryMatches,
+                numThreads=numThreads,
+                maxResults=maxResults,
+            ),
+            )
+        finally:
+            # RDKit does not restore Python's Ctrl-C handler
+            rearm_python_interrupt()
         if not raw_ids:
             return pl.DataFrame(schema={
                 'idnumber': pl.Int64, 'connectivity': pl.Utf8, 'InChIKey': pl.Utf8,
@@ -1978,7 +1983,11 @@ class PapyrusShardedSubstructureLibrary:
             with ThreadPoolExecutor(max_workers=self.n_shards) as pool:
                 frames = list(pool.map(_query_shard, range(self.n_shards)))
         else:
-            frames = [_query_shard(i) for i in range(self.n_shards)]
+            with watch_for_interrupt() as interrupted:
+                frames = []
+                for shard_idx in range(self.n_shards):
+                    interrupted.check()  # RDKit swallows Ctrl-C while matching
+                    frames.append(_query_shard(shard_idx))
 
         non_empty = [df for df in frames if df.height > 0]
         if not non_empty:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import ctypes
 import gzip
 import hashlib
 import importlib
@@ -147,32 +148,29 @@ def watch_for_interrupt() -> Iterator[InterruptWatcher]:
     :returns: the watcher, whose check() raises it
     """
     watcher = InterruptWatcher()
-    if sys.platform != 'win32':
-        yield watcher
-        rearm_python_interrupt()
-        return
+    kernel32 = None
+    listening = None
+    if sys.platform == 'win32':
+        from ctypes import wintypes  # only importable on Windows
 
-    import ctypes
-    from ctypes import wintypes
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.SetConsoleCtrlHandler.argtypes = [ctypes.c_void_p, wintypes.BOOL]
+        kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
 
-    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel32.SetConsoleCtrlHandler.argtypes = [ctypes.c_void_p, wintypes.BOOL]
-    kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+        def _on_console_event(event: int) -> bool:
+            if event in (_CTRL_C_EVENT, _CTRL_BREAK_EVENT):
+                watcher.request()
+            return False  # pass it on to Python
 
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
-    def _on_console_event(event: int) -> bool:
-        if event in (_CTRL_C_EVENT, _CTRL_BREAK_EVENT):
-            watcher.request()
-        return False  # pass it on, so Python still handles it when it can
-
-    if not kernel32.SetConsoleCtrlHandler(_on_console_event, True):
-        # No console: leave the watcher inert
-        yield watcher
-        return
+        # Fails if there is no console
+        if kernel32.SetConsoleCtrlHandler(_on_console_event, True):
+            listening = _on_console_event
     try:
         yield watcher
     finally:
-        kernel32.SetConsoleCtrlHandler(_on_console_event, False)
+        if listening is not None:
+            kernel32.SetConsoleCtrlHandler(listening, False)
         rearm_python_interrupt()
 
 
