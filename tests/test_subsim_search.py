@@ -712,6 +712,8 @@ class TestAddFingerprint(unittest.TestCase):
             ),
             patch.object(ss, 'PyTablesMultiFpStorageBackend') as mock_backend_cls,
             patch.object(ss, 'MolSupplier'),
+            patch.object(ss.shutil, 'copyfile'),
+            patch.object(ss, 'replace_with_retry'),
         ):
             engine.add_fingerprint(fingerprint=fp, papyrus_sd_file='mols.sd', progress=False, total=10)
         mock_backend_cls.return_value.change_fp_for_append.assert_called_once_with(fp)
@@ -1187,7 +1189,7 @@ class TestPyTablesMultiFpStorageBackend(unittest.TestCase):
             supplier.__iter__.return_value = iter([(1, mol), (2, mol)])
             backend.append_fps(supplier, progress=False, total=2, sort=True)
         # +1: continues after the last existing fp_id (5) rather than reusing it.
-        supplier.set_start_progress_total.assert_called_once_with(6, False, 2)
+        supplier.set_start_progress_total.assert_called_once_with(6, False, 2, None)
         mock_sort.assert_called_once()
 
     def test_append_fps_final_partial_batch_without_sort(self):
@@ -2088,6 +2090,98 @@ class TestEveryRdkitLoopAsksAboutCtrlC(unittest.TestCase):
             and isinstance(node.func, ast.Attribute) and node.func.attr == 'AddMol'
         }
         self.assertEqual([line for line in unguarded if line not in worker_lines], [])
+
+
+class TestAddFingerprintToARealDatabase(unittest.TestCase):
+    """A fingerprint added later must search exactly like one built in."""
+
+    SMILES = ['CCO', 'c1ccccc1', 'c1ccccc1O', 'CC(=O)O', 'CC(=O)Oc1ccccc1C(=O)O',
+              'CCCCN', 'c1ccncc1', 'CC(C)Cc1ccc(cc1)C(C)C(=O)O', 'C1CCCCC1', 'OCCO']
+    QUERIES = ['c1ccccc1O', 'CCO', 'CC(=O)O']
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.sd_file = self.tmpdir / 'molecules.sd'
+        with Chem.SDWriter(str(self.sd_file)) as writer:
+            for smi in self.SMILES:
+                writer.write(Chem.MolFromSmiles(smi))
+        self.morgan = MorganFingerprint(nBits=128)
+        self.atom_pair = fp.AtomPairFingerprint(nBits=256)
+
+    def _build(self, name, fingerprints):
+        h5_file = self.tmpdir / name
+        engine = FPSubSim2()
+        engine.create(sd_file=self.sd_file, outfile=h5_file, fingerprint=fingerprints,
+                      progress=False, njobs=1, n_shards=2)
+        return engine
+
+    def _search(self, h5_file, fingerprint, query):
+        engine = FPSubSim2()
+        engine.load(h5_file)
+        hits = engine.get_similarity_lib(repr(fingerprint)).similarity(query, threshold=0.0)
+        return sorted(zip(hits['InChIKey'].to_list(), np.round(hits[hits.columns[-1]].to_numpy(), 6),
+                          strict=True))
+
+    def _leftovers(self):
+        return sorted(p.name for p in self.tmpdir.iterdir()
+                      if p.name.endswith(('.adding', '.sorting', '.building')))
+
+    def test_an_added_fingerprint_finds_what_a_built_in_one_finds(self):
+        added = self._build('added.h5', [self.morgan])
+        added.add_fingerprint(self.atom_pair, self.sd_file, progress=False)
+        reference = self._build('reference.h5', [self.morgan, self.atom_pair])
+
+        self.assertEqual(set(added.available_fingerprints), {repr(self.morgan), repr(self.atom_pair)})
+        for query in self.QUERIES:
+            with self.subTest(query=query):
+                found = self._search(added.h5_filename, self.atom_pair, query)
+                self.assertEqual(len(found), len(self.SMILES))
+                self.assertEqual(found, self._search(reference.h5_filename, self.atom_pair, query))
+        # The existing fingerprint is untouched
+        self.assertEqual(self._search(added.h5_filename, self.morgan, 'CCO'),
+                         self._search(reference.h5_filename, self.morgan, 'CCO'))
+        self.assertEqual(self._leftovers(), [])
+
+    def test_ctrl_c_leaves_the_database_as_it_was(self):
+        engine = self._build('db.h5', [self.morgan])
+        before = engine.h5_filename.read_bytes()
+        with press_ctrl_c_after(3), self.assertRaises(KeyboardInterrupt):
+            engine.add_fingerprint(self.atom_pair, self.sd_file, progress=False)
+        self.assertEqual(engine.h5_filename.read_bytes(), before)
+        self.assertEqual(list(engine.available_fingerprints), [repr(self.morgan)])
+        self.assertEqual(self._leftovers(), [])
+
+    def test_a_failure_while_sorting_leaves_the_database_as_it_was(self):
+        engine = self._build('db.h5', [self.morgan])
+        before = engine.h5_filename.read_bytes()
+        with patch.object(ss, 'sort_db_file', side_effect=OSError('disk full')), \
+                self.assertRaises(OSError):
+            engine.add_fingerprint(self.atom_pair, self.sd_file, progress=False)
+        self.assertEqual(engine.h5_filename.read_bytes(), before)
+        self.assertEqual(self._leftovers(), [])
+
+    def test_disk_usage_estimate(self):
+        engine = self._build('db.h5', [self.morgan])
+        current = engine.h5_filename.stat().st_size
+        usage = engine.fingerprint_disk_usage(self.atom_pair)
+        uncompressed = len(self.SMILES) * ss._fp_row_size(self.atom_pair.length)
+        # Uncompressed, as an upper bound
+        self.assertGreaterEqual(usage.added, uncompressed)
+        # Two copies of the database exist at the peak, plus the new table.
+        self.assertGreaterEqual(usage.peak, 2 * current + uncompressed + usage.added)
+
+        engine.add_fingerprint(self.atom_pair, self.sd_file, progress=False)
+        grown = engine.h5_filename.stat().st_size - current
+        # HDF5 overhead dominates with ten molecules
+        self.assertLess(grown, usage.added + 200_000)
+
+    def test_a_wider_fingerprint_takes_more_space(self):
+        engine = self._build('db.h5', [self.morgan])
+        narrow = engine.fingerprint_disk_usage(fp.AtomPairFingerprint(nBits=256))
+        wide = engine.fingerprint_disk_usage(fp.AtomPairFingerprint(nBits=4096))
+        self.assertGreater(wide.added, narrow.added)
+        self.assertGreater(wide.peak, narrow.peak)
 
 
 if __name__ == '__main__':

@@ -10,6 +10,7 @@ import json
 import multiprocessing
 import multiprocessing.synchronize
 import queue
+import shutil
 import warnings
 from abc import ABC
 from collections import defaultdict
@@ -17,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from types import ModuleType
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
 
 import numpy as np
 import polars as pl
@@ -202,6 +203,46 @@ def _shard_for_mol_id(mol_id: int, n_shards: int) -> int:
     and partitions stay disjoint.
     """
     return mol_id % n_shards
+
+
+def papyrus_structures_file(
+        version: PapyrusVersion,
+        is3d: bool,
+        root_folder: str | Path | None = None,
+) -> tuple[Path, int | None]:
+    """Locate the structure file a Papyrus FPSubSim2 database is built from.
+
+    :param version: the downloaded Papyrus version
+    :param is3d: the 3D (stereo) file rather than the 2D one
+    :param root_folder: Papyrus data root (default: pystow's home directory)
+    :returns: the file and its molecule count
+    :raises FileNotFoundError: if the structure file is not downloaded
+    """
+    _set_root_folder(root_folder)
+    structure_dir = pystow.join('papyrus', version.pystow_path_key, 'structures')
+    filenames = locate_file(
+        structure_dir,
+        rf'\d+\.\d+_combined_{3 if is3d else 2}D_set_'
+        rf'with{"out" if not is3d else ""}_stereochemistry\.sd.*',
+    )
+    total = get_num_rows_in_file(
+        filetype='structures', is3D=is3d, version=version, root_folder=root_folder,
+    )
+    return _prefer_parquet(filenames), total
+
+
+class FingerprintDiskUsage(NamedTuple):
+    """Disk space adding a fingerprint to an FPSubSim2 database takes, in bytes."""
+
+    #: how much larger the database ends up
+    added: int
+    #: free space needed while it is added
+    peak: int
+
+
+def _fp_row_size(length: int) -> int:
+    """Bytes one molecule takes in an uncompressed table of a *length*-bit fingerprint."""
+    return tb.Description(create_schema(length)().columns)._v_dtype.itemsize
 
 
 def _derive_connectivity(props: dict, rdmol: Chem.Mol) -> tuple[str, str]:
@@ -464,23 +505,7 @@ class FPSubSim2:
             raise ValueError(f'Version {self.version.version} not found. Did you download it first?')
         self.is3d = is3d
 
-        _set_root_folder(root_folder)
-
-        structure_dir = pystow.join(
-            'papyrus', self.version.pystow_path_key, 'structures',
-        )
-        filenames = locate_file(
-            structure_dir,
-            rf'\d+\.\d+_combined_{3 if is3d else 2}D_set_'
-            rf'with{"out" if not is3d else ""}_stereochemistry\.sd.*',
-        )
-        self.sd_file = _prefer_parquet(filenames)
-        total = get_num_rows_in_file(
-            filetype='structures',
-            is3D=is3d,
-            version=self.version,
-            root_folder=root_folder,
-        )
+        self.sd_file, total = papyrus_structures_file(self.version, is3d, root_folder)
         self.create(
             sd_file=self.sd_file,
             outfile=outfile,
@@ -1039,14 +1064,35 @@ class FPSubSim2:
             in_memory_fps=in_memory_fps, fps_sort=fps_sort,
         )
 
+    def fingerprint_disk_usage(self, fingerprint: Fingerprint) -> FingerprintDiskUsage:
+        """Estimate (upper bound) the disk space :meth:`add_fingerprint` would take.
+
+        :param fingerprint: the :class:`~fingerprint.Fingerprint` to add
+        :raises RuntimeError: if no database is loaded
+        """
+        if self.h5_filename is None:
+            raise RuntimeError('call create_from_papyrus()/create()/load() before fingerprint_disk_usage()')
+        with _open_h5(self.h5_filename, mode='r') as h5file:
+            n_molecules = h5file.root.mol_mappings.nrows
+        uncompressed = n_molecules * _fp_row_size(fingerprint.length)
+        # Popcount index: sorted int64 column plus row numbers
+        index = n_molecules * 16
+        added = uncompressed + index
+        current = Path(self.h5_filename).stat().st_size
+        # Working copy with the new table, plus its sorted copy
+        peak = (current + uncompressed + index) + (current + added)
+        return FingerprintDiskUsage(added=added, peak=peak)
+
     def add_fingerprint(
             self,
             fingerprint: Fingerprint,
-            papyrus_sd_file: str,
+            papyrus_sd_file: str | Path,
             progress: bool = True,
             total: int | None = None,
     ) -> None:
         """Add a new fingerprint type to the database.
+
+        Works on a copy, so the database is untouched on failure.
 
         :param fingerprint: the :class:`~fingerprint.Fingerprint` to add
         :param papyrus_sd_file: SD file the database was built from
@@ -1060,15 +1106,33 @@ class FPSubSim2:
         if signature in available_fps:
             print(f'Fingerprint {signature!r} is already available.')
             return
-        backend = PyTablesMultiFpStorageBackend(self.h5_filename, available_fps[0])
-        backend.change_fp_for_append(fingerprint)
-        backend.append_fps(
-            MolSupplier(source=papyrus_sd_file),
-            total=total,
-            progress=progress,
-        )
-        # Invalidate the fingerprint cache.
-        self._avail_fp = None
+        h5_filename = Path(self.h5_filename)
+        work_file = h5_filename.with_name(h5_filename.name + '.adding')
+        try:
+            close_open_hdf5_handles(work_file)
+            shutil.copyfile(h5_filename, work_file)
+            backend = PyTablesMultiFpStorageBackend(work_file, available_fps[0], in_memory_fps=False)
+            backend.change_fp_for_append(fingerprint)
+            with MolSupplier(source=papyrus_sd_file) as supplier:
+                backend.append_fps(
+                    supplier, total=total, progress=progress,
+                    desc=f'🔍 Adding {fingerprint.name} fingerprints',
+                )
+            close_open_hdf5_handles(work_file, h5_filename)
+            replace_with_retry(work_file, h5_filename)
+        except BaseException:
+            leftovers = [work_file, work_file.with_name(work_file.name + '.sorting')]
+            close_open_hdf5_handles(*leftovers)
+            for path in leftovers:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    # Keep the original error
+                    pass
+            raise
+        finally:
+            # Invalidate the fingerprint cache.
+            self._avail_fp = None
 
     def add_molecules(
             self,
@@ -1531,23 +1595,35 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
             progress: bool = True,
             total: int | None = None,
             sort: bool = True,
+            desc: str | None = None,
     ) -> None:
-        """Append fingerprints for molecules from *supplier* to the database."""
-        with tb.open_file(self.fp_filename, mode='a') as fp_file:
+        """Append fingerprints for molecules from *supplier* to the database.
+
+        :param supplier: molecules to append
+        :param progress: display a progress bar
+        :param total: molecule count for the progress bar
+        :param sort: sort the database by popcount afterwards
+        :param desc: progress bar description
+        """
+        with _open_h5(self.fp_filename, mode='a') as fp_file, watch_for_interrupt() as interrupted:
             fps_table = fp_file.get_node(self._current_fp_path)
             # +1: continue after the last existing id, don't reuse it.
             start_id = max(
                 (row['fp_id'] for row in fps_table.iterrows()), default=0,
             ) + 1
-            supplier.set_start_progress_total(start_id, progress, total)
+            supplier.set_start_progress_total(start_id, progress, total, desc)
             fps = []
             for mol_id, rdmol in supplier:
+                interrupted.check()  # RDKit may swallow Ctrl-C while it fingerprints
                 fps.append((mol_id, *self._fp_func.get(rdmol)))
                 if len(fps) == BATCH_WRITE_SIZE:
                     fps_table.append(fps)
                     fps = []
             if fps:
                 fps_table.append(fps)
+            # Sorting needs a popcount index
+            if not fps_table.cols.popcnt.is_indexed:
+                fps_table.cols.popcnt.create_index(kind='full')
         if sort:
             sort_db_file(self.fp_filename, verbose=progress)
 
@@ -1577,14 +1653,13 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
                 fp_group, 'popcounts', tb.ObjectAtom(),
                 f'Popcounts of {fp_group._v_name}',
             )
+            # Read before the file (and node) is closed
+            group_name = fp_group._v_name
 
-        self._current_fp_path = f'/similarity_info/{fp_group._v_name}/fps'
-        self._current_popcounts_path = f'/similarity_info/{fp_group._v_name}/popcounts'
+        self._current_fp_path = f'/similarity_info/{group_name}/fps'
+        self._current_popcounts_path = f'/similarity_info/{group_name}/popcounts'
         self.fp_type, self.fp_params, self.rdkit_ver = self.read_parameters()
         self._fp_func = get_fp_from_name(self.fp_type, **self.fp_params)
-        print(f'Empty table created for {self._current_fp!r}. '
-              'Call `append_fps` to populate it.',
-              )
 
 
 class _MappingMixin:

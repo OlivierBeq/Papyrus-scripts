@@ -3,7 +3,7 @@
 """Filtering functions for the Papyrus dataset."""
 
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -860,11 +860,17 @@ def _load_fpsubsim2(fpsubsim2_file: str | Path, fingerprint: Fingerprint | None)
     fpss2 = FPSubSim2()
     fpss2.load(fpsubsim2_file)
     if fingerprint is not None and repr(fingerprint) not in fpss2.available_fingerprints:
-        raise ValueError(
-            f'FPSubSim2 database does not contain fingerprint {fingerprint.name!r}. '
-            f'Available: {list(fpss2.available_fingerprints)}',
-        )
+        raise ValueError(_missing_fingerprint_message(fingerprint, fpss2.available_fingerprints))
     return fpss2
+
+
+def _missing_fingerprint_message(fingerprint: Fingerprint, available: Iterable[str]) -> str:
+    """Error message for a fingerprint missing from an FPSubSim2 database."""
+    # str(): HDF5 returns numpy strings
+    return (
+        f'FPSubSim2 database does not contain fingerprint {fingerprint.name!r}. '
+        f'Available: {[str(signature) for signature in available]}'
+    )
 
 
 def _collect_similar_molecules(

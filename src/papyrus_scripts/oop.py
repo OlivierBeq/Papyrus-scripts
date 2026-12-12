@@ -15,6 +15,7 @@ import pandas as pd
 import polars as pl
 import prodec
 import pystow
+from tqdm.auto import tqdm
 
 from . import download, preprocess, reader, subsim_search
 from .fingerprint import Fingerprint, MorganFingerprint
@@ -578,6 +579,8 @@ class PapyrusDataset:
     ) -> PapyrusDataset:
         """Keep samples with structures similar to any of the given SMILES.
 
+        If the FPSubSim2 database lacks *fp*, you are asked whether to add it.
+
         :param smiles: query SMILES string(s)
         :param fp: fingerprint type to use (default: :class:`~fingerprint.MorganFingerprint`)
         :param threshold: Tanimoto similarity threshold (default: 0.7)
@@ -597,6 +600,8 @@ class PapyrusDataset:
             cuda: bool = False,
     ) -> PapyrusDataset:
         """Keep samples with structures **not** similar to any of the given SMILES.
+
+        If the FPSubSim2 database lacks *fp*, you are asked whether to add it.
 
         :param smiles: query SMILES string(s)
         :param fp: fingerprint type to use (default: :class:`~fingerprint.MorganFingerprint`)
@@ -938,9 +943,8 @@ class _FilterSpec:
     #: required), because the OOP layer intentionally requires them
     #: explicitly even though preprocess.py defaults them
     required: frozenset = field(default_factory=frozenset)
-    #: optional callable run on self before delegating, e.g.
-    #: FPSubSim2Engine._ensure_loaded
-    pre_hook: Callable[[Any], None] | None = None
+    #: optional callable(self, call kwargs) run before delegating
+    pre_hook: Callable[[Any, Mapping[str, Any]], None] | None = None
 
 
 def _build_filter_method(spec: _FilterSpec) -> Callable:
@@ -968,15 +972,17 @@ def _build_filter_method(spec: _FilterSpec) -> Callable:
     def method(self, *args, **kwargs):
         bound = new_sig.bind(self, *args, **kwargs)
         bound.apply_defaults()
-        if spec.pre_hook is not None:
-            spec.pre_hook(self)
-        call_kwargs = {tname: getattr(self, attr) for tname, attr in spec.context.items()}
+        call_kwargs = {}
         for local_name, value in bound.arguments.items():
             if local_name == 'self':
                 continue
             if local_name in spec.optional_defaults and value is None:
                 value = spec.optional_defaults[local_name]()
             call_kwargs[spec.renames.get(local_name, local_name)] = value
+        if spec.pre_hook is not None:
+            spec.pre_hook(self, call_kwargs)
+        # After the hook, which may set the database path
+        call_kwargs.update({tname: getattr(self, attr) for tname, attr in spec.context.items()})
         # Re-resolve preprocess.<target_name> at call time (not the `target`
         # captured above) so unittest.mock.patch on preprocess.* still works.
         # Routed through _apply_lazy so a not-yet-downloaded (_LazyBioactivity)
@@ -1128,26 +1134,26 @@ _FPSUBSIM2_SPECS = [
         renames={'smiles': 'molecule_smiles', 'fp': 'fingerprint'},
         context={'fpsubsim2_file': 'path'},
         optional_defaults={'fp': lambda: MorganFingerprint()},
-        pre_hook=lambda self: self._ensure_loaded(),
+        pre_hook=lambda self, kwargs: self._ensure_loaded(kwargs['fingerprint']),
     ),
     _FilterSpec(
         target_name='keep_dissimilar', name='keep_dissimilar_molecules',
         renames={'smiles': 'molecule_smiles', 'fp': 'fingerprint'},
         context={'fpsubsim2_file': 'path'},
         optional_defaults={'fp': lambda: MorganFingerprint()},
-        pre_hook=lambda self: self._ensure_loaded(),
+        pre_hook=lambda self, kwargs: self._ensure_loaded(kwargs['fingerprint']),
     ),
     _FilterSpec(
         target_name='keep_substructure', name='keep_substructure_molecules',
         renames={'smiles': 'molecule_smiles'},
         context={'fpsubsim2_file': 'path'},
-        pre_hook=lambda self: self._ensure_loaded(),
+        pre_hook=lambda self, kwargs: self._ensure_loaded(),
     ),
     _FilterSpec(
         target_name='keep_not_substructure', name='keep_not_substructure_molecules',
         renames={'smiles': 'molecule_smiles'},
         context={'fpsubsim2_file': 'path'},
-        pre_hook=lambda self: self._ensure_loaded(),
+        pre_hook=lambda self, kwargs: self._ensure_loaded(),
     ),
 ]
 
@@ -1258,35 +1264,94 @@ class FPSubSim2Engine:
                 n_shards=n_shards,
                 pattern_holder_bits=pattern_holder_bits,
             )
-            # Checked upfront: build errors are OSErrors too and must not trigger a download
-            try:
-                structures_ready = reader.molecular_structures_available(
-                    is3d=self.papyrus_params['is3d'],
-                    version=self.papyrus_params['version'],
-                    source_path=self.papyrus_params['source_path'],
-                )
-            except _NOT_AVAILABLE_LOCALLY:
-                structures_ready = False
-            if not structures_ready:
-                download.download_papyrus(
-                    outdir=self.papyrus_params['source_path'],
-                    version=self.papyrus_params['version'].pystow_path_key,  # not .version: must match the folder key
-                    nostereo=not self.papyrus_params['is3d'],
-                    stereo=self.papyrus_params['is3d'],
-                    only_pp=False,
-                    structures=True,
-                    descriptors=None,
-                    progress=self.papyrus_params['download_progress'],
-                    disk_margin=self.papyrus_params['disk_margin'],
-                    keep_xz=self.papyrus_params['keep_original_files'],
-                )
+            self._ensure_structures()
             self.fpsubsim2.create_from_papyrus(**create_kwargs)
         return Path(self.path)
 
-    def _ensure_loaded(self) -> None:
-        """Create the database if needed, then load it."""
+    def _ensure_structures(self) -> None:
+        """Download the structure file if missing."""
+        # Checked upfront: build errors are OSErrors too and must not trigger a download
+        try:
+            structures_ready = reader.molecular_structures_available(
+                is3d=self.papyrus_params['is3d'],
+                version=self.papyrus_params['version'],
+                source_path=self.papyrus_params['source_path'],
+            )
+        except _NOT_AVAILABLE_LOCALLY:
+            structures_ready = False
+        if not structures_ready:
+            download.download_papyrus(
+                outdir=self.papyrus_params['source_path'],
+                version=self.papyrus_params['version'].pystow_path_key,  # not .version: must match the folder key
+                nostereo=not self.papyrus_params['is3d'],
+                stereo=self.papyrus_params['is3d'],
+                only_pp=False,
+                structures=True,
+                descriptors=None,
+                progress=self.papyrus_params['download_progress'],
+                disk_margin=self.papyrus_params['disk_margin'],
+                keep_xz=self.papyrus_params['keep_original_files'],
+            )
+
+    def _ensure_loaded(self, fingerprint: Fingerprint | None = None) -> None:
+        """Create the database if needed, load it and offer to add *fingerprint* if missing."""
+        if fingerprint is not None:
+            if self.path is None:
+                self.path = self._resolve_path()
+            if not Path(self.path).is_file():
+                # Cheaper to build it in now than to add it later
+                wanted = self.fp if isinstance(self.fp, list) else [self.fp]
+                if repr(fingerprint) not in {repr(fp) for fp in wanted}:
+                    self.fp = [*wanted, fingerprint]
         self.create_fp_subsim_search()
         self.fpsubsim2.load(fpsubsim_path=self.path)
+        if fingerprint is not None and repr(fingerprint) not in self.fpsubsim2.available_fingerprints:
+            self._offer_to_add_fingerprint(fingerprint)
+
+    def _offer_to_add_fingerprint(self, fingerprint: Fingerprint) -> None:
+        """Ask whether to add *fingerprint* to the database, and add it if so."""
+        missing = preprocess._missing_fingerprint_message(
+            fingerprint, self.fpsubsim2.available_fingerprints,
+        )
+        usage = self.fpsubsim2.fingerprint_disk_usage(fingerprint)
+        folder = Path(self.path).parent
+        free = IO.get_disk_space(folder)
+        size = tqdm.format_sizeof
+        if free - usage.peak <= 0:
+            download._print_banner(
+                '🚫', 'Not enough disk space',
+                f'Adding the {fingerprint.name} fingerprint would leave no space on disk.',
+                f'Available: {size(free)}B',
+                f'Required:  {size(usage.peak)}B',
+            )
+            raise ValueError(f'{missing}. There is not enough disk space to add it.')
+        lines = [
+            f'The FPSubSim2 database has no {fingerprint.name} fingerprints. They '
+            'can be added to it, which computes them for every molecule.',
+            f'Available: {size(free)}B',
+            f'The database grows by up to {size(usage.added)}B, and needs up to '
+            f'{size(usage.peak)}B free while they are added.',
+        ]
+        disk_margin = self.papyrus_params['disk_margin']
+        if not IO.enough_disk_space(folder, usage.peak, disk_margin):
+            lines.append(
+                f'⚠️ This leaves less than the {disk_margin:.0%} of disk space '
+                'normally kept free as a safety margin.',
+            )
+        download._print_banner('🧬', f'Add the {fingerprint.name} fingerprint?', *lines)
+        try:
+            answer = input('Add it to the database (Y/N): ')
+        except EOFError:
+            # No one to ask: decline
+            answer = ''
+        if answer.strip().upper() not in ('Y', 'YES'):
+            raise ValueError(f'{missing}. Adding it was declined.')
+        self._ensure_structures()
+        sd_file, total = subsim_search.papyrus_structures_file(
+            self.papyrus_params['version'], self.papyrus_params['is3d'],
+            self.papyrus_params['source_path'],
+        )
+        self.fpsubsim2.add_fingerprint(fingerprint, sd_file, progress=True, total=total)
 
     def _set_data(
             self,

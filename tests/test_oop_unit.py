@@ -8,7 +8,9 @@ pl.DataFrame via PapyrusDataset._from_data(), to exercise PapyrusDataFilter
 without any network access.
 """
 
+import contextlib
 import inspect
+import io
 import json
 import tempfile
 import unittest
@@ -20,7 +22,8 @@ import polars as pl
 import prodec
 
 from src.papyrus_scripts import oop as oop_mod
-from src.papyrus_scripts.fingerprint import MorganFingerprint
+from src.papyrus_scripts import subsim_search
+from src.papyrus_scripts.fingerprint import AtomPairFingerprint, MorganFingerprint
 from src.papyrus_scripts.oop import (
     FPSubSim2Engine,
     PapyrusDataset,
@@ -1325,6 +1328,147 @@ class TestFPSubSim2EngineDirectMethods(unittest.TestCase):
         ):
             engine.keep_similar_molecules(smiles='CCO', threshold=0.5)
         self.assertIsInstance(mock_keep.call_args.kwargs['fingerprint'], MorganFingerprint)
+
+
+class TestSimilaritySearchOffersToAddAMissingFingerprint(unittest.TestCase):
+    """A missing fingerprint is offered, with its disk space, before it is added."""
+
+    GiB = 1024 ** 3
+
+    def setUp(self):
+        fpsubsim2_class_patch = patch('src.papyrus_scripts.oop.subsim_search.FPSubSim2')
+        fpsubsim2_class_patch.start()
+        self.addCleanup(fpsubsim2_class_patch.stop)
+        self.dataset = make_dataset()
+        self.dataset.papyrus_params['version'] = IO.PapyrusVersion('2022.04.2')
+        self.engine = self.dataset._fpsubsim2
+
+        tmp = tempfile.NamedTemporaryFile(suffix='.h5', delete=False)
+        tmp.close()
+        self.addCleanup(Path(tmp.name).unlink, missing_ok=True)
+        self.engine.path = tmp.name  # an existing database
+
+        self.morgan = MorganFingerprint()
+        self.atom_pair = AtomPairFingerprint()
+        db = self.engine.fpsubsim2
+        db.available_fingerprints = {repr(self.morgan): self.morgan}
+        db.fingerprint_disk_usage.return_value = subsim_search.FingerprintDiskUsage(
+            added=300 * 1024 ** 2, peak=2 * self.GiB,
+        )
+        self.free = 100 * self.GiB
+        for target, value in (
+            ('src.papyrus_scripts.oop.IO.get_disk_space', lambda folder: self.free),
+            ('src.papyrus_scripts.oop.IO.enough_disk_space', lambda folder, required, margin: True),
+        ):
+            p = patch(target, side_effect=value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.structures = patch(
+            'src.papyrus_scripts.oop.subsim_search.papyrus_structures_file',
+            return_value=(Path('structures.sd.parquet'), 1234),
+        )
+        self.structures.start()
+        self.addCleanup(self.structures.stop)
+        ensure = patch.object(type(self.engine), '_ensure_structures')
+        self.ensure_structures = ensure.start()
+        self.addCleanup(ensure.stop)
+
+    def _search(self, answer, method='keep_similar_molecules', fp=None):
+        """Run *method* with *answer* typed at the prompt; return (stdout, input mock)."""
+        stdout = io.StringIO()
+        if isinstance(answer, str):
+            input_mock = MagicMock(return_value=answer)
+        else:  # an exception, raised instead of an answer
+            input_mock = MagicMock(side_effect=answer)
+        with (
+            patch('builtins.input', input_mock),
+            patch(f'src.papyrus_scripts.oop.preprocess.{method.replace("_molecules", "")}',
+                  return_value=pl.DataFrame()),
+            contextlib.redirect_stdout(stdout),
+        ):
+            getattr(self.dataset, method)('c1ccccc1', fp=fp or self.atom_pair)
+        return stdout.getvalue(), input_mock
+
+    def test_approval_adds_the_fingerprint_from_the_structure_file(self):
+        out, asked = self._search('Y')
+        asked.assert_called_once()
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once_with(
+            self.atom_pair, Path('structures.sd.parquet'), progress=True, total=1234,
+        )
+        self.ensure_structures.assert_called_once()  # downloaded first if missing
+
+    def test_lowercase_and_spelled_out_answers_count(self):
+        for answer in ('y', ' yes ', 'Yes'):
+            with self.subTest(answer=answer):
+                self.engine.fpsubsim2.add_fingerprint.reset_mock()
+                self._search(answer)
+                self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_the_prompt_states_the_disk_space(self):
+        out, _ = self._search('Y')
+        self.assertIn('AtomPair', out)
+        # tqdm sizes are decimal
+        self.assertIn('grows by up to 315MB', out)
+        self.assertIn('needs up to 2.15GB free', out)
+        self.assertIn('Available: 107GB', out)
+        self.assertNotIn('safety margin', out)
+
+    def test_refusing_raises_what_was_raised_before(self):
+        for answer in ('N', 'n', '', 'maybe'):
+            with self.subTest(answer=answer), self.assertRaises(ValueError) as caught:
+                self._search(answer)
+            message = str(caught.exception)
+            self.assertIn("FPSubSim2 database does not contain fingerprint 'AtomPair'", message)
+            self.assertIn(f"Available: [{repr(self.morgan)!r}]", message)  # no np.str_(...)
+            self.assertIn('declined', message)
+        self.engine.fpsubsim2.add_fingerprint.assert_not_called()
+
+    def test_no_one_to_ask_counts_as_refusing(self):
+        with self.assertRaises(ValueError) as caught:
+            self._search(EOFError)
+        self.assertIn('declined', str(caught.exception))
+        self.engine.fpsubsim2.add_fingerprint.assert_not_called()
+
+    def test_dissimilar_search_asks_too(self):
+        _, asked = self._search('Y', method='keep_dissimilar_molecules')
+        asked.assert_called_once()
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_a_fingerprint_the_database_has_is_not_asked_about(self):
+        _, asked = self._search('Y', fp=self.morgan)
+        asked.assert_not_called()
+        self.engine.fpsubsim2.add_fingerprint.assert_not_called()
+
+    def test_the_question_comes_when_the_filter_is_called_not_at_aggregate(self):
+        with patch('builtins.input', return_value='N'), self.assertRaises(ValueError), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.dataset.keep_similar_molecules('c1ccccc1', fp=self.atom_pair)
+
+    def test_low_disk_space_is_warned_about_but_still_asked(self):
+        with patch('src.papyrus_scripts.oop.IO.enough_disk_space', return_value=False):
+            out, asked = self._search('Y')
+        self.assertIn('safety margin', out)
+        asked.assert_called_once()
+
+    def test_without_room_for_it_nothing_is_asked(self):
+        self.free = 1 * self.GiB  # less than the 2 GiB peak
+        with patch('builtins.input') as asked, self.assertRaises(ValueError) as caught, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.dataset.keep_similar_molecules('c1ccccc1', fp=self.atom_pair)
+        self.assertIn('not enough disk space', str(caught.exception))
+        asked.assert_not_called()
+        self.engine.fpsubsim2.add_fingerprint.assert_not_called()
+
+    def test_a_new_database_is_built_with_the_fingerprint_asked_for(self):
+        Path(self.engine.path).unlink()
+        with patch('src.papyrus_scripts.oop.reader.molecular_structures_available', return_value=True):
+            self.engine.fpsubsim2.available_fingerprints = {
+                repr(self.morgan): self.morgan, repr(self.atom_pair): self.atom_pair,
+            }
+            _, asked = self._search('Y')
+        built_with = self.engine.fpsubsim2.create_from_papyrus.call_args.kwargs['fingerprint']
+        self.assertEqual({repr(f) for f in built_with}, {repr(self.morgan), repr(self.atom_pair)})
+        asked.assert_not_called()
 
 
 class TestPapyrusMoleculeSetExtras(unittest.TestCase):
