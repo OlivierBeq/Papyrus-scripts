@@ -13,6 +13,7 @@ from tqdm.auto import tqdm
 
 from .fingerprint import Fingerprint, MorganFingerprint
 from .subsim_search import FPSubSim2
+from .utils.IO import PBAR_NCOLS, notebook_safe_ncols
 
 #: Any of the two input forms accepted by every public filter.
 DataInput = pl.DataFrame | pl.LazyFrame
@@ -887,7 +888,7 @@ def _collect_similar_molecules(
     engine = fpss2.get_similarity_lib(fp_signature=repr(fingerprint), cuda=cuda)
     frames = [
         engine.similarity(smi, threshold=threshold)
-        for smi in tqdm(molecule_smiles, desc=desc)
+        for smi in tqdm(molecule_smiles, desc=desc, ncols=notebook_safe_ncols(PBAR_NCOLS))
     ]
     result = pl.concat(frames, how='diagonal')
     return result.select(['InChIKey', result.columns[-1]])
@@ -969,7 +970,7 @@ def _collect_substructure_molecules(
     engine = fpss2.get_substructure_lib()
     frames = [
         engine.substructure(smi)
-        for smi in tqdm(molecule_smiles, desc=desc)
+        for smi in tqdm(molecule_smiles, desc=desc, ncols=notebook_safe_ncols(PBAR_NCOLS))
     ]
     return pl.concat(frames, how='diagonal')
 
@@ -1038,7 +1039,7 @@ def consume_chunks(
         return generator.collect()
 
     frames: list[pl.DataFrame] = []
-    iterable = tqdm(generator, total=total) if progress else generator
+    iterable = tqdm(generator, total=total, ncols=notebook_safe_ncols(PBAR_NCOLS)) if progress else generator
     for item in iterable:
         if isinstance(item, pl.DataFrame):
             frames.append(item)

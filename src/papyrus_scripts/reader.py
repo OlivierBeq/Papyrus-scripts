@@ -13,6 +13,7 @@ from prodec import Descriptor, Transform
 from tqdm.auto import tqdm
 
 from .utils.IO import (
+    PBAR_NCOLS,
     PapyrusVersion,
     _prefer_parquet,
     _set_root_folder,
@@ -20,6 +21,7 @@ from .utils.IO import (
     data_type_section_default,
     load_data_type_schemas,
     locate_file,
+    notebook_safe_ncols,
     papyrus_version_module,
     process_data_version,
     read_jsonfile,
@@ -589,7 +591,9 @@ def _read_structures_chunked(
     if not isinstance(chunksize, int) or chunksize < 1:
         raise ValueError('chunksize must be a positive integer.')
 
-    pbar = tqdm(desc='Loading molecular structures') if verbose else None
+    pbar = tqdm(
+        desc='Loading molecular structures', ncols=notebook_safe_ncols(PBAR_NCOLS),
+    ) if verbose else None
     if pbar is not None:
         widen_indeterminate_notebook_bar(pbar)
     rows: list = []

@@ -593,6 +593,56 @@ class TestPapyrusFileLabel(unittest.TestCase):
         self.assertEqual(set(captured), {'Converting proteins'})
 
 
+class TestEveryProgressBarHasTheSameWidth(unittest.TestCase):
+    """Every progress bar sets ncols=PBAR_NCOLS so bars line up."""
+
+    @staticmethod
+    def _bar_calls(path: Path):
+        """Yield (lineno, call) for every tqdm()/trange() call in *path*."""
+        import ast
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = (
+                func.id if isinstance(func, ast.Name)
+                else func.attr if isinstance(func, ast.Attribute)
+                else None
+            )
+            if name in ('tqdm', 'trange'):
+                yield node.lineno, node
+
+    def test_every_bar_in_the_package_passes_ncols(self):
+        package = Path(IO.__file__).parent.parent
+        sources = sorted(package.rglob('*.py'))
+        self.assertTrue(sources, 'no package sources found')
+        missing = [
+            f'{path.relative_to(package)}:{lineno}'
+            for path in sources
+            for lineno, call in self._bar_calls(path)
+            if not any(kw.arg == 'ncols' for kw in call.keywords)
+        ]
+        self.assertEqual(missing, [], f'progress bars without ncols: {missing}')
+
+    def test_the_conversion_functions_default_to_the_shared_width(self):
+        import inspect
+        for func in (IO.convert_xz_to_parquet, IO._convert_xz_to_parquet_pandas,
+                     IO.convert_sd_to_parquet):
+            with self.subTest(func=func.__name__):
+                default = inspect.signature(func).parameters['ncols'].default
+                self.assertEqual(default, IO.PBAR_NCOLS)
+
+    def test_the_bar_is_as_wide_as_the_width_says(self):
+        bar = IO.tqdm(total=2, desc='Converting proteins',
+                      ncols=IO.PBAR_NCOLS, file=io.StringIO())
+        try:
+            bar.update(2)
+            self.assertEqual(len(str(bar)), IO.PBAR_NCOLS)
+        finally:
+            bar.close()
+
+
 class TestNaValuesByColumn(unittest.TestCase):
     """_na_values_by_column makes '' null in numeric columns only."""
 

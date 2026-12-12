@@ -56,6 +56,10 @@ _user_agent_factory: Any | None = None
 _BLOCKED_STATUS_CODES = frozenset({403, 429})
 
 
+#: Width of progress bars
+PBAR_NCOLS: int = 100
+
+
 def notebook_safe_ncols(ncols: int | None) -> int | None:
     """Return *ncols*, or ``None`` if ``tqdm.auto`` resolved to the notebook widget backend.
 
@@ -1059,7 +1063,8 @@ def convert_xz_to_gz(
             gzip.open(tmp_file, 'wb', compresslevel=compression_level) as oh,
         ):
             if progress:
-                pbar = tqdm(desc='Determining size', unit='B', unit_scale=True)
+                pbar = tqdm(desc='Determining size', unit='B', unit_scale=True,
+                            ncols=notebook_safe_ncols(PBAR_NCOLS))
                 widen_indeterminate_notebook_bar(pbar)
                 size = fh.seek(0, 2)
                 fh.seek(0, 0)
@@ -1226,7 +1231,7 @@ def convert_xz_to_parquet(
         position: int = 0,
         total: int | None = None,
         leave: bool = True,
-        ncols: int = 100,
+        ncols: int = PBAR_NCOLS,
         on_progress: Callable[[int], None] | None = None,
         on_reset: Callable[[], None] | None = None,
 ) -> None:
@@ -1337,7 +1342,7 @@ def _convert_xz_to_parquet_pandas(
         position: int = 0,
         total: int | None = None,
         leave: bool = True,
-        ncols: int = 100,
+        ncols: int = PBAR_NCOLS,
         on_progress: Callable[[int], None] | None = None,
         on_reset: Callable[[], None] | None = None,
 ) -> None:
@@ -1489,7 +1494,7 @@ def convert_sd_to_parquet(
         position: int = 0,
         total: int | None = None,
         leave: bool = True,
-        ncols: int = 100,
+        ncols: int = PBAR_NCOLS,
         on_progress: Callable[[int], None] | None = None,
 ) -> None:
     """Losslessly convert an LZMA-compressed SD file to a structures Parquet file.
@@ -1614,7 +1619,8 @@ def convert_gz_to_xz(
             lzma.open(tmp_file, 'wb', preset=preset) as oh,
         ):
             if progress:
-                pbar = tqdm(desc='Determining size', unit='B', unit_scale=True)
+                pbar = tqdm(desc='Determining size', unit='B', unit_scale=True,
+                            ncols=notebook_safe_ncols(PBAR_NCOLS))
                 widen_indeterminate_notebook_bar(pbar)
                 size = fh.seek(0, 2)
                 fh.seek(0, 0)

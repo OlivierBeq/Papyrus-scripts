@@ -24,7 +24,7 @@ from rdkit.Chem import (
 )
 from tqdm.auto import tqdm
 
-from .IO import notebook_safe_ncols, widen_indeterminate_notebook_bar
+from .IO import PBAR_NCOLS, notebook_safe_ncols, widen_indeterminate_notebook_bar
 
 
 @contextmanager
@@ -633,7 +633,7 @@ class MolSupplier:
         if self._iter_progress:
             enumerated = tqdm(
                 enumerated, total=self._iter_total, desc=self._iter_desc,
-                ncols=notebook_safe_ncols(100),
+                ncols=notebook_safe_ncols(PBAR_NCOLS),
             )
             widen_indeterminate_notebook_bar(enumerated)
 

@@ -70,6 +70,7 @@ from tqdm.auto import tqdm
 from .neuralnet import MultiTaskNNClassifier, MultiTaskNNRegressor, SingleTaskNNClassifier, SingleTaskNNRegressor
 from .preprocess import yscrambling
 from .reader import read_molecular_descriptors, read_protein_descriptors
+from .utils.IO import PBAR_NCOLS, notebook_safe_ncols
 
 #: Splitters whose .split() uses groups - passing it to any other splitter
 #: (e.g. KFold) just triggers sklearn's ignored-groups warning.
@@ -251,7 +252,10 @@ def crossvalidate_model(data: pd.DataFrame,
     """
     X, y = data.iloc[:, 1:], data.iloc[:, 0].values.ravel()
     fold_metrics: list[dict[str, Any]] = []
-    pbar = tqdm(desc='Fitting model', total=folds.n_splits + 1, leave=leave) if verbose else None
+    pbar = tqdm(
+        desc='Fitting model', total=folds.n_splits + 1, leave=leave,
+        ncols=notebook_safe_ncols(PBAR_NCOLS),
+    ) if verbose else None
     try:
         models: dict[str, RegressorMixin | ClassifierMixin] = {}
         split_groups = groups if isinstance(folds, _GROUP_AWARE_SPLITTERS) else None
@@ -634,7 +638,10 @@ def qsar(data: pd.DataFrame | pl.DataFrame | pl.LazyFrame,
     targets = list(data['target_id'].unique())
     n_targets = len(targets)
     cv_leave = _leave_bar(leave_level, 2)
-    pbar = tqdm(total=n_targets, smoothing=0.1, leave=_leave_bar(leave_level, 1)) if verbose else None
+    pbar = tqdm(
+        total=n_targets, smoothing=0.1, leave=_leave_bar(leave_level, 1),
+        ncols=notebook_safe_ncols(PBAR_NCOLS),
+    ) if verbose else None
     try:
         # Build QSAR model for targets reaching criteria
         for i_target in range(n_targets - 1, -1, -1):

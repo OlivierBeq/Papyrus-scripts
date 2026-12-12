@@ -74,7 +74,15 @@ except ImportError:
     class FPSim2CudaEngine:  # type: ignore[no-redef]
         """Stub for FPSim2.FPSim2Cuda.FPSim2CudaEngine when cupy is absent."""
 
-from .utils.IO import PapyrusVersion, _prefer_parquet, _set_root_folder, get_num_rows_in_file, locate_file
+from .utils.IO import (
+    PBAR_NCOLS,
+    PapyrusVersion,
+    _prefer_parquet,
+    _set_root_folder,
+    get_num_rows_in_file,
+    locate_file,
+    notebook_safe_ncols,
+)
 from .utils.mol_reader import MolSupplier
 
 # find_spec detects cupy without importing it; the actual import is
@@ -289,7 +297,10 @@ def _sort_into(filename: Path, tmp_filename: Path, filters: tb.Filters, stats: d
             ]
             total = sum(len(tables) for _, tables in group_tables) + 1
 
-            pbar = tqdm(total=total, desc='Optimizing FPSubSim2 file', disable=not verbose)
+            pbar = tqdm(
+                total=total, desc='Optimizing FPSubSim2 file',
+                ncols=notebook_safe_ncols(PBAR_NCOLS), disable=not verbose,
+            )
             for simfp_group, fp_tables in group_tables:
                 dst_group = simfp_group._f_copy(
                     siminfo_group, recursive=False, filters=filters, stats=stats,
@@ -322,7 +333,7 @@ def _sort_into(filename: Path, tmp_filename: Path, filters: tb.Filters, stats: d
                 dst_group._f_close()
             siminfo_group._f_close()
 
-            pbar.set_description('Optimizing remaining groups and arrays')
+            pbar.set_description('Optimizing other data')
             for node in src.iter_nodes(src.root):
                 if isinstance(node, tb.group.Group):
                     if isinstance(node, tb.group.RootGroup) or 'similarity_info' in str(node):
@@ -769,7 +780,10 @@ class FPSubSim2:
 
         procs = [p for p in (reader, fp_writer, subst_writer, *workers) if p is not None]
         wait_first = [p for p in (reader, *workers) if p is not None]
-        pbar = tqdm(total=total, smoothing=0.0, desc='🔍 Building FPSubSim2 database') if progress else None
+        pbar = tqdm(
+            total=total, smoothing=0.0, desc='🔍 Building FPSubSim2 database',
+            ncols=notebook_safe_ncols(PBAR_NCOLS),
+        ) if progress else None
         try:
             if reader is not None:
                 reader.start()

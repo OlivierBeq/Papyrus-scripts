@@ -19,6 +19,7 @@ import requests
 from tqdm.auto import tqdm
 
 from .utils.IO import (
+    PBAR_NCOLS,
     PapyrusVersion,
     _set_root_folder,
     assert_sha256sum,
@@ -113,9 +114,6 @@ def _size_for_ftype(sizes: dict, ftype: str, sha256: str | None = None) -> int |
         return _ROW_COUNT_OVERRIDE_BY_SHA256[sha256]
     return None
 
-
-#: Width of progress bars
-_PBAR_NCOLS = 100
 
 #: Width of printed banners
 _BANNER_WIDTH = 78
@@ -676,7 +674,7 @@ def download_papyrus(outdir: str | Path | None = None,
                 desc=f'Downloading version {pv.version}',
                 unit='B',
                 unit_scale=True,
-                ncols=notebook_safe_ncols(_PBAR_NCOLS),
+                ncols=notebook_safe_ncols(PBAR_NCOLS),
                 position=0,
             )
 
@@ -861,7 +859,7 @@ def download_papyrus(outdir: str | Path | None = None,
                     # Unknown total until sizes is loaded, unless nothing to convert.
                     total=(0 if not to_convert_ftypes else None),
                     desc='Converting files', unit=' row', unit_scale=True,
-                    ncols=notebook_safe_ncols(_PBAR_NCOLS), position=1,
+                    ncols=notebook_safe_ncols(PBAR_NCOLS), position=1,
                 )
                 widen_indeterminate_notebook_bar(converting_pbar)
             converter_process, task_queue, error_queue, progress_queue = _start_converter(progress)
@@ -1205,9 +1203,10 @@ def remove_papyrus(
         if progress:
             pbar = tqdm(
                 total=total,
-                desc=f'Removing files from version {pv}',
+                desc=f'Removing version {pv}',
                 unit='B',
                 unit_scale=True,
+                ncols=notebook_safe_ncols(PBAR_NCOLS),
             )
 
         for ftype in present:
