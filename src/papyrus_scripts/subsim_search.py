@@ -84,6 +84,7 @@ from .utils.IO import (
     locate_file,
     notebook_safe_ncols,
     replace_with_retry,
+    watch_for_interrupt,
 )
 from .utils.mol_reader import MolSupplier
 
@@ -365,6 +366,8 @@ def _sort_into(filename: Path, tmp_filename: Path, filters: tb.Filters, stats: d
                 )
                 pbar.set_description(f'Optimizing {simfp_group._v_name}')
                 for fp_table in fp_tables:
+                    # Only stop between tables, never mid-copy
+                    interrupted.check()
                     dst_fp_table = fp_table.copy(
                         dst_group,
                         fp_table.name,
@@ -723,8 +726,9 @@ class FPSubSim2:
             with MolSupplier(source=self.sd_file, total=total,
                              show_progress=progress, start_id=1,
                              desc='🔍 Building FPSubSim2 database',
-                             ) as supplier:
+                             ) as supplier, watch_for_interrupt() as interrupted:
                 for mol_id, rdmol in supplier:
+                    interrupted.check()  # RDKit swallows Ctrl-C while it fingerprints
                     shard_idx = _shard_for_mol_id(mol_id, n_shards)
                     libs[shard_idx].AddMol(rdmol)
                     shard_mol_ids[shard_idx].append(mol_id)
@@ -872,17 +876,22 @@ class FPSubSim2:
             if progress_queue is not None:
                 # Poll instead of blocking join() so the bar updates live.
                 remaining = list(wait_first)
-                while remaining:
-                    _pump_progress_queue(progress_queue, pbar)
-                    remaining = [p for p in remaining if p.is_alive()]
+                with watch_for_interrupt() as interrupted:
+                    while remaining:
+                        # Unwind on Ctrl-C rather than wait on the children
+                        interrupted.check()
+                        _pump_progress_queue(progress_queue, pbar)
+                        remaining = [p for p in remaining if p.is_alive()]
             for p in wait_first:
                 p.join()
 
             fp_output_queue.put('STOP')
 
             if progress_queue is not None:
-                while fp_writer.is_alive():
-                    _pump_progress_queue(progress_queue, pbar)
+                with watch_for_interrupt() as interrupted:
+                    while fp_writer.is_alive():
+                        interrupted.check()
+                        _pump_progress_queue(progress_queue, pbar)
             fp_writer.join()
             if progress_queue is not None:
                 _pump_progress_queue(progress_queue, pbar, timeout=0.0)  # catch any late-arriving count
@@ -1107,8 +1116,9 @@ class FPSubSim2:
             substruct_lib = cast(PapyrusSubstructureLibrary, self.get_substructure_lib())
             with MolSupplier(source=papyrus_sd_file, total=total,
                              show_progress=progress, start_id=start_id,
-                             ) as supplier:
+                             ) as supplier, watch_for_interrupt() as interrupted:
                 for _, rdmol in supplier:
+                    interrupted.check()  # RDKit swallows Ctrl-C while it fingerprints
                     substruct_lib.AddMol(rdmol)
 
             lib_bytes = _serialize_substruct_lib(substruct_lib)
@@ -1128,8 +1138,9 @@ class FPSubSim2:
             new_mol_ids_by_shard: defaultdict[int, list[int]] = defaultdict(list)
             with MolSupplier(source=papyrus_sd_file, total=total,
                              show_progress=progress, start_id=start_id,
-                             ) as supplier:
+                             ) as supplier, watch_for_interrupt() as interrupted:
                 for mol_id, rdmol in supplier:
+                    interrupted.check()  # RDKit swallows Ctrl-C while it fingerprints
                     shard_idx = _shard_for_mol_id(mol_id, sharded_lib.n_shards)
                     lib = sharded_lib._resident[shard_idx]
                     if lib is None:

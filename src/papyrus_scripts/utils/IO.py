@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
 import gzip
 import hashlib
 import importlib
@@ -14,11 +15,13 @@ import lzma
 import os
 import re
 import shutil
+import signal
+import sys
 import time
 import uuid
 import warnings
 from collections import namedtuple
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -97,6 +100,80 @@ def replace_with_retry(
             time.sleep(delay)
         else:
             return
+
+
+class InterruptWatcher:
+    """Records a Ctrl-C that Python did not see."""
+
+    def __init__(self) -> None:
+        self._requested = False
+
+    @property
+    def requested(self) -> bool:
+        """Whether Ctrl-C has been pressed since the last :meth:`check`."""
+        return self._requested
+
+    def request(self) -> None:
+        """Record a Ctrl-C."""
+        self._requested = True
+
+    def check(self) -> None:
+        """Raise KeyboardInterrupt if Ctrl-C has been pressed."""
+        if self._requested:
+            self._requested = False
+            raise KeyboardInterrupt
+
+
+def rearm_python_interrupt() -> None:
+    """Restore Python's SIGINT handler, which RDKit replaces without restoring."""
+    try:
+        handler = signal.getsignal(signal.SIGINT)
+        if callable(handler):
+            signal.signal(signal.SIGINT, handler)
+    except (ValueError, OSError, TypeError):
+        # Not the main thread, or no signal support
+        pass
+
+
+#: Windows console stop events
+_CTRL_C_EVENT = 0
+_CTRL_BREAK_EVENT = 1
+
+
+@contextlib.contextmanager
+def watch_for_interrupt() -> Iterator[InterruptWatcher]:
+    """Catch Ctrl-C even while RDKit holds the interrupt signal (Windows only).
+
+    :returns: the watcher, whose check() raises it
+    """
+    watcher = InterruptWatcher()
+    if sys.platform != 'win32':
+        yield watcher
+        rearm_python_interrupt()
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.SetConsoleCtrlHandler.argtypes = [ctypes.c_void_p, wintypes.BOOL]
+    kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+    def _on_console_event(event: int) -> bool:
+        if event in (_CTRL_C_EVENT, _CTRL_BREAK_EVENT):
+            watcher.request()
+        return False  # pass it on, so Python still handles it when it can
+
+    if not kernel32.SetConsoleCtrlHandler(_on_console_event, True):
+        # No console: leave the watcher inert
+        yield watcher
+        return
+    try:
+        yield watcher
+    finally:
+        kernel32.SetConsoleCtrlHandler(_on_console_event, False)
+        rearm_python_interrupt()
 
 
 def notebook_safe_ncols(ncols: int | None) -> int | None:
