@@ -22,6 +22,7 @@ import prodec
 from src.papyrus_scripts import oop as oop_mod
 from src.papyrus_scripts.fingerprint import MorganFingerprint
 from src.papyrus_scripts.oop import (
+    FPSubSim2Engine,
     PapyrusDataset,
     PapyrusDescriptorSet,
     PapyrusMoleculeSet,
@@ -459,8 +460,12 @@ class TestPapyrusDatasetKeepOriginalFiles(unittest.TestCase):
             dataset.papyrus_params['keep_original_files'] = True
             engine = dataset._fpsubsim2
             engine.path = '/nonexistent_xyz/file.h5'
-            engine.fpsubsim2.create_from_papyrus.side_effect = [FileNotFoundError, None]
-            with patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download:
+            with (
+                # Missing structures are downloaded before the build.
+                patch('src.papyrus_scripts.oop.reader.molecular_structures_available',
+                      return_value=False),
+                patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            ):
                 engine._ensure_loaded()
             self.assertEqual(mock_download.call_args.kwargs['keep_xz'], True)
 
@@ -1517,6 +1522,59 @@ class TestProteinDescriptorsDoNotLoopOnABadType(unittest.TestCase):
             result = self._protein_set().protein_descriptors('unirep')
         self.assertIs(result, expected)
         mock_download.assert_not_called()
+
+
+class TestFpSubSim2BuildDoesNotDownloadOnItsOwnErrors(unittest.TestCase):
+    """A failing build raises without downloading or rebuilding."""
+
+    def _engine(self):
+        engine = FPSubSim2Engine.__new__(FPSubSim2Engine)
+        engine.papyrus_params = dict(
+            version=IO.PapyrusVersion(version='2024.09.2'), is3d=False,
+            source_path=None, download_progress=False, keep_original_files=False,
+            disk_margin=0.10,
+        )
+        engine.fp = MorganFingerprint()
+        engine.path = Path('nonexistent_fpsubsim2.h5')
+        engine.progress = False
+        engine.fpsubsim2 = MagicMock()
+        return engine
+
+    def test_a_failing_build_is_reported_as_itself(self):
+        engine = self._engine()
+        engine.fpsubsim2.create_from_papyrus.side_effect = PermissionError('held open')
+        with (
+            patch('src.papyrus_scripts.oop.reader.molecular_structures_available',
+                  return_value=True),
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+        ):
+            with self.assertRaises(PermissionError):
+                engine.create_fp_subsim_search()
+        mock_download.assert_not_called()
+        self.assertEqual(engine.fpsubsim2.create_from_papyrus.call_count, 1)
+
+    def test_missing_structures_are_downloaded_before_building(self):
+        engine = self._engine()
+        with (
+            patch('src.papyrus_scripts.oop.reader.molecular_structures_available',
+                  return_value=False),
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+        ):
+            engine.create_fp_subsim_search()
+        mock_download.assert_called_once()
+        self.assertTrue(mock_download.call_args.kwargs['structures'])
+        self.assertEqual(engine.fpsubsim2.create_from_papyrus.call_count, 1)
+
+    def test_present_structures_are_not_downloaded_again(self):
+        engine = self._engine()
+        with (
+            patch('src.papyrus_scripts.oop.reader.molecular_structures_available',
+                  return_value=True),
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+        ):
+            engine.create_fp_subsim_search()
+        mock_download.assert_not_called()
+        engine.fpsubsim2.create_from_papyrus.assert_called_once()
 
 
 class TestProteinDescriptorsPerVersion(unittest.TestCase):

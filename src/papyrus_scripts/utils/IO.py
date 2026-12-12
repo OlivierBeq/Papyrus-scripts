@@ -14,6 +14,7 @@ import lzma
 import os
 import re
 import shutil
+import time
 import uuid
 import warnings
 from collections import namedtuple
@@ -58,6 +59,44 @@ _BLOCKED_STATUS_CODES = frozenset({403, 429})
 
 #: Width of progress bars
 PBAR_NCOLS: int = 100
+
+
+#: Attempts and delay (s) of replace_with_retry
+_REPLACE_ATTEMPTS = 10
+_REPLACE_DELAY = 0.5
+
+
+def replace_with_retry(
+        source: str | Path,
+        target: str | Path,
+        attempts: int = _REPLACE_ATTEMPTS,
+        delay: float = _REPLACE_DELAY,
+) -> None:
+    """Rename *source* onto *target*, retrying while the file is locked.
+
+    :param source: file to move
+    :param target: path to replace
+    :param attempts: number of attempts
+    :param delay: seconds between attempts
+    :raises OSError: if the last attempt fails
+    """
+    source, target = Path(source), Path(target)
+    for attempt in range(1, attempts + 1):
+        try:
+            source.replace(target)
+        except PermissionError as exc:
+            if attempt == attempts:
+                raise PermissionError(
+                    exc.errno,
+                    f'Could not put {source.name} in place of {target.name} after '
+                    f'{attempts} attempts ({exc.strerror}). Something still holds one '
+                    f'of them open - close any program reading {target}, and any '
+                    f'leftover handle on it in this session.',
+                    str(source), getattr(exc, 'winerror', None), str(target),
+                ) from exc
+            time.sleep(delay)
+        else:
+            return
 
 
 def notebook_safe_ncols(ncols: int | None) -> int | None:

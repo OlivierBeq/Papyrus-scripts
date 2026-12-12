@@ -1258,9 +1258,16 @@ class FPSubSim2Engine:
                 n_shards=n_shards,
                 pattern_holder_bits=pattern_holder_bits,
             )
+            # Checked upfront: build errors are OSErrors too and must not trigger a download
             try:
-                self.fpsubsim2.create_from_papyrus(**create_kwargs)
+                structures_ready = reader.molecular_structures_available(
+                    is3d=self.papyrus_params['is3d'],
+                    version=self.papyrus_params['version'],
+                    source_path=self.papyrus_params['source_path'],
+                )
             except _NOT_AVAILABLE_LOCALLY:
+                structures_ready = False
+            if not structures_ready:
                 download.download_papyrus(
                     outdir=self.papyrus_params['source_path'],
                     version=self.papyrus_params['version'].pystow_path_key,  # not .version: must match the folder key
@@ -1273,7 +1280,7 @@ class FPSubSim2Engine:
                     disk_margin=self.papyrus_params['disk_margin'],
                     keep_xz=self.papyrus_params['keep_original_files'],
                 )
-                self.fpsubsim2.create_from_papyrus(**create_kwargs)
+            self.fpsubsim2.create_from_papyrus(**create_kwargs)
         return Path(self.path)
 
     def _ensure_loaded(self) -> None:

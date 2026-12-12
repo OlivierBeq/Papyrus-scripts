@@ -593,6 +593,77 @@ class TestPapyrusFileLabel(unittest.TestCase):
         self.assertEqual(set(captured), {'Converting proteins'})
 
 
+class TestReplaceWithRetry(unittest.TestCase):
+    """On Windows a new file may be held open briefly."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.root = Path(self._tmpdir.name)
+        self.source = self.root / 'db.h5.sorting'
+        self.target = self.root / 'db.h5'
+        self.source.write_bytes(b'new')
+        self.target.write_bytes(b'old')
+
+    def test_replaces_the_target(self):
+        IO.replace_with_retry(self.source, self.target)
+        self.assertEqual(self.target.read_bytes(), b'new')
+        self.assertFalse(self.source.exists())
+
+    def test_does_not_wait_when_the_first_attempt_works(self):
+        with mock.patch.object(IO.time, 'sleep') as mock_sleep:
+            IO.replace_with_retry(self.source, self.target)
+        mock_sleep.assert_not_called()
+
+    def test_retries_until_whatever_holds_the_file_lets_go(self):
+        attempts = []
+        real_replace = Path.replace
+
+        def flaky(self_path, target):
+            attempts.append(target)
+            if len(attempts) < 3:
+                raise PermissionError(13, 'Access is denied')
+            return real_replace(self_path, target)
+
+        with (
+            mock.patch.object(Path, 'replace', flaky),
+            mock.patch.object(IO.time, 'sleep') as mock_sleep,
+        ):
+            IO.replace_with_retry(self.source, self.target, attempts=5, delay=0.01)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+        self.assertEqual(self.target.read_bytes(), b'new')
+
+    def test_gives_up_with_a_message_naming_both_files(self):
+        with (
+            mock.patch.object(
+                Path, 'replace', side_effect=PermissionError(13, 'Access is denied')),
+            mock.patch.object(IO.time, 'sleep'),
+        ):
+            with self.assertRaises(PermissionError) as ctx:
+                IO.replace_with_retry(self.source, self.target, attempts=3, delay=0)
+        message = str(ctx.exception)
+        self.assertIn(self.source.name, message)
+        self.assertIn(self.target.name, message)
+        self.assertIn('3 attempts', message)
+
+    def test_keeps_the_original_error_as_the_cause(self):
+        original = PermissionError(13, 'Access is denied')
+        with (
+            mock.patch.object(Path, 'replace', side_effect=original),
+            mock.patch.object(IO.time, 'sleep'),
+        ):
+            with self.assertRaises(PermissionError) as ctx:
+                IO.replace_with_retry(self.source, self.target, attempts=1)
+        self.assertIs(ctx.exception.__cause__, original)
+
+    def test_other_errors_are_not_retried(self):
+        with mock.patch.object(IO.time, 'sleep') as mock_sleep:
+            with self.assertRaises(FileNotFoundError):
+                IO.replace_with_retry(self.root / 'absent', self.target)
+        mock_sleep.assert_not_called()
+
+
 class TestEveryProgressBarHasTheSameWidth(unittest.TestCase):
     """Every progress bar sets ncols=PBAR_NCOLS so bars line up."""
 

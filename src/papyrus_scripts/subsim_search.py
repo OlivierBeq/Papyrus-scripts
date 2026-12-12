@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import multiprocessing
@@ -82,6 +83,7 @@ from .utils.IO import (
     get_num_rows_in_file,
     locate_file,
     notebook_safe_ncols,
+    replace_with_retry,
 )
 from .utils.mol_reader import MolSupplier
 
@@ -257,6 +259,59 @@ def _build_result_df(
     return df.with_columns(pl.Series(score_col, scores))
 
 
+def _close_open_nodes(h5file) -> None:
+    """Close nodes of *h5file* left open, which would keep it locked."""
+    try:
+        nodes = list(h5file.walk_nodes('/'))
+    except Exception:  # noqa: BLE001 - nothing to close is not a failure
+        return
+    for node in nodes:
+        if node is getattr(h5file, 'root', None):
+            continue
+        try:
+            node._f_close()
+        except Exception:  # noqa: BLE001 - a node already closed is fine
+            pass
+
+
+@contextlib.contextmanager
+def _open_h5(path: str | Path, mode: str = 'r'):
+    """Open an HDF5 file, closing its nodes as well as the file itself."""
+    with tb.open_file(path, mode=mode) as h5file:
+        try:
+            yield h5file
+        finally:
+            # Must happen before the file closes
+            _close_open_nodes(h5file)
+
+
+def close_open_hdf5_handles(*paths: str | Path) -> list[Path]:
+    """Close HDF5 handles this process still holds on *paths*, e.g. after an interrupted build.
+
+    :param paths: files whose handles to close
+    :returns: the paths that had a handle open
+    """
+    wanted = {Path(path).resolve(): Path(path) for path in paths}
+    closed = []
+    for handler in list(tb.file._open_files.handlers):
+        try:
+            resolved = Path(handler.filename).resolve()
+        except OSError:  # a name the filesystem can no longer resolve
+            continue
+        if resolved not in wanted:
+            continue
+        handler.close()
+        closed.append(wanted[resolved])
+    if closed:
+        warnings.warn(
+            'Closed a leftover HDF5 handle on '
+            + ', '.join(path.name for path in closed)
+            + ', probably left by an interrupted build in this session.',
+            stacklevel=2,
+        )
+    return closed
+
+
 def sort_db_file(filename: str | Path, verbose: bool = False) -> None:
     """Sort an FPSubSim2 HDF5 file by fingerprint popcount.
 
@@ -266,6 +321,7 @@ def sort_db_file(filename: str | Path, verbose: bool = False) -> None:
 
     :param filename: path to the ``.h5`` FPSubSim2 database
     :param verbose: show a progress bar
+    :raises PermissionError: if the database is held open elsewhere
     """
     filename = Path(filename)
     tmp_filename = filename.with_name(filename.name + '.sorting')
@@ -277,16 +333,18 @@ def sort_db_file(filename: str | Path, verbose: bool = False) -> None:
 
     try:
         _sort_into(filename, tmp_filename, filters, stats, verbose)
+        # A stale handle would block the replace
+        close_open_hdf5_handles(filename, tmp_filename)
+        replace_with_retry(tmp_filename, filename)
     except BaseException:
         tmp_filename.unlink(missing_ok=True)
         raise
-    tmp_filename.replace(filename)
 
 
 def _sort_into(filename: Path, tmp_filename: Path, filters: tb.Filters, stats: dict, verbose: bool) -> None:
     """Copy *filename* into *tmp_filename*, sorted (helper for :func:`sort_db_file`)."""
-    with tb.open_file(filename, mode='r') as src:
-        with tb.open_file(tmp_filename, mode='w') as dst:
+    with _open_h5(filename, mode='r') as src, watch_for_interrupt() as interrupted:
+        with _open_h5(tmp_filename, mode='w') as dst:
             siminfo_group = dst.create_group(
                 dst.root, 'similarity_info', 'Infos for similarity search',
             )
@@ -496,11 +554,18 @@ class FPSubSim2:
             )
         except BaseException:
             # Remove all build artifacts, incl. sort_db_file's own '.sorting'.
-            for path in self.h5_filename.parent.glob(f'{self.h5_filename.name}*'):
-                path.unlink(missing_ok=True)
+            artifacts = list(self.h5_filename.parent.glob(f'{self.h5_filename.name}*'))
+            close_open_hdf5_handles(*artifacts)
+            for path in artifacts:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    # Keep the original error
+                    pass
             raise
 
-        self.h5_filename.replace(final_h5_filename)
+        close_open_hdf5_handles(self.h5_filename, final_h5_filename)
+        replace_with_retry(self.h5_filename, final_h5_filename)
         self.h5_filename = final_h5_filename
         self.load(self.h5_filename)
 
@@ -516,8 +581,25 @@ class FPSubSim2:
             pattern_holder_bits: int,
     ) -> None:
         """Write the schema to ``self.h5_filename`` and populate it."""
+        self._write_schema(fingerprint, dim_tag, resolved_n_shards, pattern_holder_bits)
+
+        if parallel:
+            self._parallel_create(njobs, fingerprint, progress, total, resolved_n_shards, pattern_holder_bits)
+        else:
+            self._single_process_create(fingerprint, progress, total, resolved_n_shards, pattern_holder_bits)
+
+    def _write_schema(
+            self,
+            fingerprint: list[Fingerprint],
+            dim_tag: str,
+            resolved_n_shards: int,
+            pattern_holder_bits: int,
+    ) -> None:
+        """Create the empty groups, tables and arrays the build fills in."""
         filters = tb.Filters()
-        with tb.open_file(self.h5_filename, mode='w') as h5file:
+        # A stale handle from an unfinished build would block truncation
+        close_open_hdf5_handles(self.h5_filename)
+        with _open_h5(self.h5_filename, mode='w') as h5file:
             simil_group = h5file.create_group(
                 h5file.root, 'similarity_info', 'Infos for similarity search',
             )
@@ -578,11 +660,6 @@ class FPSubSim2:
                 fp_table.attrs.length = fp_type.length
                 fp_table.attrs.fp_params = json.dumps(fp_type.params)
 
-        if parallel:
-            self._parallel_create(njobs, fingerprint, progress, total, resolved_n_shards, pattern_holder_bits)
-        else:
-            self._single_process_create(fingerprint, progress, total, resolved_n_shards, pattern_holder_bits)
-
     def load(self, fpsubsim_path: str | Path) -> None:
         """Load an existing FPSubSim2 database file.
 
@@ -594,7 +671,7 @@ class FPSubSim2:
             raise ValueError(f'File does not exist: {fpsubsim_path!r}')
 
         try:
-            with tb.open_file(fpsubsim_path) as h5file:
+            with _open_h5(fpsubsim_path) as h5file:
                 rdkit_version, version_str, dim_tag = h5file.root.config.read()[0]
         except Exception as exc:
             raise ValueError(
@@ -630,7 +707,7 @@ class FPSubSim2:
         """Populate similarity and substructure tables from a single process."""
         if self.h5_filename is None:
             raise RuntimeError('h5_filename not set before _single_process_create()')
-        with tb.open_file(self.h5_filename, mode='r+') as h5file:
+        with _open_h5(self.h5_filename, mode='r+') as h5file:
             libs = [
                 SubstructLibrary(CachedSmilesMolHolder(), PatternHolder(pattern_holder_bits))
                 for _ in range(n_shards)
@@ -838,7 +915,7 @@ class FPSubSim2:
         if self._avail_fp is not None:
             return self._avail_fp
         self._avail_fp = {}
-        with tb.open_file(self.h5_filename, mode='r') as h5file:
+        with _open_h5(self.h5_filename, mode='r') as h5file:
             for group in h5file.walk_groups('/similarity_info/'):
                 if not group._v_name:
                     continue
@@ -868,7 +945,7 @@ class FPSubSim2:
         """
         if self.h5_filename is None or not self.h5_filename.is_file():
             raise ValueError('Database file must be created first.')
-        with tb.open_file(self.h5_filename, mode='r') as h5file:
+        with _open_h5(self.h5_filename, mode='r') as h5file:
             subst_group = h5file.root.substructure_info
             format_version = getattr(subst_group._v_attrs, 'format_version', 1)
             if format_version == 1:
@@ -998,7 +1075,7 @@ class FPSubSim2:
         if self.h5_filename is None:
             raise RuntimeError('call create_from_papyrus()/create()/load() before add_molecules()')
 
-        with tb.open_file(self.h5_filename, mode='r') as h5file:
+        with _open_h5(self.h5_filename, mode='r') as h5file:
             # +1: continue after the last idnumber, don't reuse it.
             start_id = max(
                 (row['idnumber'] for row in h5file.root.mol_mappings.iterrows()), default=0,
@@ -1012,7 +1089,7 @@ class FPSubSim2:
             for mol_id, rdmol in supplier:
                 connectivity, inchikey = _derive_connectivity(rdmol.GetPropsAsDict(), rdmol)
                 mappings.append((mol_id, connectivity, inchikey))
-        with tb.open_file(self.h5_filename, mode='a') as h5file:
+        with _open_h5(self.h5_filename, mode='a') as h5file:
             h5file.root.mol_mappings.append(mappings)
             h5file.root.mol_mappings.flush()
             h5file.root.mol_mappings.cols.idnumber.reindex()
@@ -1038,7 +1115,7 @@ class FPSubSim2:
             padding = _padding_for(lib_bytes)
             lib_bytes = _pad_to_int64(lib_bytes)
 
-            with tb.open_file(self.h5_filename, mode='a') as h5file:
+            with _open_h5(self.h5_filename, mode='a') as h5file:
                 h5file.remove_node(h5file.root.substructure_info.substruct_lib)
                 arr = h5file.create_earray(
                     h5file.root.substructure_info, 'substruct_lib',
@@ -1062,7 +1139,7 @@ class FPSubSim2:
                     new_mol_ids_by_shard[shard_idx].append(mol_id)
 
             # Only shards that actually received new molecules are rewritten.
-            with tb.open_file(self.h5_filename, mode='a') as h5file:
+            with _open_h5(self.h5_filename, mode='a') as h5file:
                 for shard_idx, new_ids in new_mol_ids_by_shard.items():
                     # Non-None: populated for every touched shard in the loop above.
                     lib = cast(PapyrusSubstructureLibrary, sharded_lib._resident[shard_idx])
@@ -1276,7 +1353,7 @@ def _fp_writer_process(
     similarity_insert: defaultdict[str, list] = defaultdict(list)
 
     try:
-        with tb.open_file(h5_filename, mode='r+') as h5file:
+        with _open_h5(h5_filename, mode='r+') as h5file:
             while True:
                 data = fp_output_queue.get()
                 if data == 'STOP':
@@ -1311,7 +1388,7 @@ def _fp_writer_process(
                         node.flush()
                     similarity_insert = defaultdict(list)
 
-        with tb.open_file(h5_filename, mode='r+') as h5file:
+        with _open_h5(h5_filename, mode='r+') as h5file:
             h5file.root.mol_mappings.cols.idnumber.reindex()
     finally:
         fp_writer_done.set()
@@ -1334,7 +1411,7 @@ def _subst_writer_process(
 
     fp_writer_done.wait()
 
-    with tb.open_file(h5_filename, mode='r+') as h5file:
+    with _open_h5(h5_filename, mode='r+') as h5file:
         for shard_idx, (lib_bytes, padding, mol_ids) in shards.items():
             shard_table = h5file.get_node(f'/substructure_info/shard_{shard_idx}/substruct_lib')
             shard_table.attrs.padding = padding
@@ -1360,7 +1437,7 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
         self.fp_filename = fp_filename
         self.name = 'pytables'
 
-        with tb.open_file(self.fp_filename, mode='r') as fp_file:
+        with _open_h5(self.fp_filename, mode='r') as fp_file:
             self._fp_table_mappings: dict[str, list[str]] = {}
             for group in fp_file.walk_groups('/similarity_info/'):
                 if not group._v_name:
@@ -1388,12 +1465,12 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
             self.load_fps(in_memory_fps, fps_sort)
         self.load_popcnt_bins(fps_sort)
 
-        with tb.open_file(self.fp_filename, mode='r') as fp_file:
+        with _open_h5(self.fp_filename, mode='r') as fp_file:
             self.chunk_size = fp_file.get_node(self._current_fp_path).chunkshape[0] * 120
 
     def read_parameters(self) -> tuple[str, dict, str]:
         """Read fingerprint metadata for the currently selected fingerprint."""
-        with tb.open_file(self.fp_filename, mode='r') as fp_file:
+        with _open_h5(self.fp_filename, mode='r') as fp_file:
             rdkit_ver = fp_file.root.config[0]
             fp_table = fp_file.get_node(self._current_fp_path)
             fp_type = fp_table.attrs.fp_type
@@ -1402,7 +1479,7 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
 
     def get_fps_chunk(self, chunk_range: tuple[int, int]) -> np.ndarray:
         """Read fingerprints in row range *chunk_range* (start, stop) from the current table."""
-        with tb.open_file(self.fp_filename, mode='r') as fp_file:
+        with _open_h5(self.fp_filename, mode='r') as fp_file:
             return fp_file.get_node(self._current_fp_path)[slice(*chunk_range)]
 
     def load_popcnt_bins(self, fps_sort: bool) -> None:
@@ -1410,12 +1487,12 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
         if fps_sort:
             self.popcnt_bins = self.calc_popcnt_bins(self.fps)
         else:
-            with tb.open_file(self.fp_filename, mode='r') as fp_file:
+            with _open_h5(self.fp_filename, mode='r') as fp_file:
                 self.popcnt_bins = fp_file.get_node(self._current_popcounts_path).read()
 
     def load_fps(self, in_memory_fps: bool, fps_sort: bool) -> None:
         """Load fingerprints into memory for the currently selected fingerprint type."""
-        with tb.open_file(self.fp_filename, mode='r') as fp_file:
+        with _open_h5(self.fp_filename, mode='r') as fp_file:
             fps = fp_file.get_node(self._current_fp_path)[:]
             if fps_sort:
                 fps.sort(order='popcnt')
@@ -1426,7 +1503,7 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
 
     def delete_fps(self, ids_list: list[int]) -> None:
         """Delete fingerprint rows by their integer IDs."""
-        with tb.open_file(self.fp_filename, mode='a') as fp_file:
+        with _open_h5(self.fp_filename, mode='a') as fp_file:
             fps_table = fp_file.get_node(self._current_fp_path)
             for fp_id in ids_list:
                 to_delete = [
@@ -1471,7 +1548,7 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
         particle = create_schema(fingerprint.length)
         filters = tb.Filters()
 
-        with tb.open_file(self.fp_filename, mode='a') as fp_file:
+        with _open_h5(self.fp_filename, mode='a') as fp_file:
             fp_group = fp_file.create_group(
                 '/similarity_info/', self._current_fp,
                 f'Similarity {self._current_fp}',
@@ -1520,7 +1597,7 @@ class _MappingMixin:
             if int(i) != i:
                 raise ValueError(f'All indices must be integers; got {i!r}.')
 
-        with tb.open_file(self.fp_filename) as fp_file:
+        with _open_h5(self.fp_filename) as fp_file:
             mappings_table = fp_file.root.mol_mappings
             colnames = mappings_table.cols._v_colnames
             data = mappings_table.read()

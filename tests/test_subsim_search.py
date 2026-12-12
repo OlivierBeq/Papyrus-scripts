@@ -20,8 +20,12 @@ from unittest.mock import ANY, MagicMock, call, patch
 
 import numpy as np
 import polars as pl
-import pytest
 from rdkit import Chem
+
+try:
+    import pytest
+except ImportError:  # only used for a warning filter
+    pytest = None
 
 from src.papyrus_scripts import fingerprint as fp
 from src.papyrus_scripts import subsim_search as ss
@@ -40,6 +44,14 @@ from src.papyrus_scripts.subsim_search import (
     _padding_for,
     _serialize_substruct_lib,
     _validate_fingerprints,
+)
+from src.papyrus_scripts.utils.IO import PBAR_NCOLS
+
+
+#: pytables raises from a node finalizer at GC
+_ignore_pytables_finalizer_noise = (
+    pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
+    if pytest is not None else (lambda cls: cls)
 )
 
 
@@ -1703,7 +1715,10 @@ class TestParallelCreateProgressReporting(unittest.TestCase):
                 n_shards=1, pattern_holder_bits=2048,
             )
 
-        mock_tqdm.assert_called_once_with(total=10, smoothing=0.0, desc=ANY)
+        # ncols: every bar in the package is fixed to the same width.
+        mock_tqdm.assert_called_once_with(
+            total=10, smoothing=0.0, desc=ANY, ncols=PBAR_NCOLS,
+        )
         pbar.update.assert_has_calls([call(5), call(3), call(2)])
         pbar.close.assert_called_once()
         for proc in process_instances:
@@ -1717,7 +1732,7 @@ class TestParallelCreateProgressReporting(unittest.TestCase):
 # from one node's __del__ during later GC (pytables 3.11.1). Reproduces with
 # bare pytables calls alone - a pytables finalizer bug, not a leak in
 # FPSubSim2/sort_db_file; silenced rather than worked around.
-@pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
+@_ignore_pytables_finalizer_noise
 class TestFPSubSim2AllFingerprints(unittest.TestCase):
     """End-to-end (unmocked): build a real .h5 db with every fingerprint type and query it."""
 
@@ -1769,6 +1784,117 @@ class TestFPSubSim2AllFingerprints(unittest.TestCase):
                 self.assertGreaterEqual(result.height, 1)
                 score_col = [c for c in result.columns if c.startswith('Tanimoto')][0]
                 self.assertAlmostEqual(result[score_col].max(), 1.0, places=3)
+
+
+@unittest.skipUnless(HAS_TABLES and HAS_FPSIM2, 'requires tables and FPSim2')
+@_ignore_pytables_finalizer_noise
+class TestBuildLeavesNoOpenHandle(unittest.TestCase):
+    """A finished build leaves no HDF5 handle open."""
+
+    SMILES = ['CCO', 'c1ccccc1', 'c1ccccc1O', 'CC(=O)O', 'CC(=O)Oc1ccccc1C(=O)O']
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.sd_file = self.tmpdir / 'molecules.sd'
+        with Chem.SDWriter(str(self.sd_file)) as writer:
+            for smi in self.SMILES:
+                writer.write(Chem.MolFromSmiles(smi))
+
+    def _build(self, n_shards):
+        h5_file = self.tmpdir / f'shards_{n_shards}.h5'
+        FPSubSim2().create(
+            sd_file=self.sd_file, outfile=h5_file,
+            fingerprint=[MorganFingerprint(nBits=128)],
+            progress=False, njobs=1, n_shards=n_shards,
+        )
+        return h5_file
+
+    def test_the_database_can_be_renamed_once_built(self):
+        # A file still open cannot be renamed on Windows.
+        for n_shards in (1, 2, 4, 8):
+            with self.subTest(n_shards=n_shards):
+                h5_file = self._build(n_shards)
+                moved = h5_file.with_suffix('.moved')
+                h5_file.replace(moved)      # raises PermissionError if held open
+                moved.replace(h5_file)
+                self.assertTrue(h5_file.is_file())
+
+    def test_no_build_artefact_is_left_behind(self):
+        h5_file = self._build(ss.DEFAULT_N_SHARDS_SINGLE_PROCESS)
+        leftovers = sorted(
+            p.name for p in self.tmpdir.iterdir() if '.building' in p.name or '.sorting' in p.name
+        )
+        self.assertEqual(leftovers, [])
+        self.assertTrue(h5_file.is_file())
+
+    def test_pytables_registry_is_empty_afterwards(self):
+        self._build(ss.DEFAULT_N_SHARDS_SINGLE_PROCESS)
+        self.assertEqual(list(ss.tb.file._open_files.filenames), [])
+
+
+@unittest.skipUnless(HAS_TABLES, 'requires tables')
+class TestCloseOpenHdf5Handles(unittest.TestCase):
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.path = self.tmpdir / 'db.h5'
+        with ss.tb.open_file(self.path, mode='w') as h5file:
+            h5file.create_array(h5file.root, 'x', [1, 2, 3])
+
+    def test_closes_a_handle_this_process_left_open(self):
+        handle = ss.tb.open_file(self.path, mode='r')
+        self.addCleanup(lambda: handle.isopen and handle.close())
+        with self.assertWarns(UserWarning):
+            closed = ss.close_open_hdf5_handles(self.path)
+        self.assertEqual(closed, [self.path])
+        self.assertFalse(handle.isopen)
+
+    def test_leaves_other_files_alone(self):
+        other = self.tmpdir / 'other.h5'
+        with ss.tb.open_file(other, mode='w'):
+            pass
+        handle = ss.tb.open_file(other, mode='r')
+        self.addCleanup(handle.close)
+        self.assertEqual(ss.close_open_hdf5_handles(self.path), [])
+        self.assertTrue(handle.isopen)
+
+    def test_says_nothing_when_there_is_nothing_to_close(self):
+        import warnings as _warnings
+        with _warnings.catch_warnings(record=True) as caught:
+            _warnings.simplefilter('always')
+            self.assertEqual(ss.close_open_hdf5_handles(self.path), [])
+        self.assertEqual(caught, [])
+
+    def test_a_path_that_does_not_exist_is_not_an_error(self):
+        self.assertEqual(ss.close_open_hdf5_handles(self.tmpdir / 'nope.h5'), [])
+
+
+@unittest.skipUnless(HAS_TABLES, 'requires tables')
+class TestSortDbFileCleansUpAfterItself(unittest.TestCase):
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.path = self.tmpdir / 'db.h5'
+        with ss.tb.open_file(self.path, mode='w') as h5file:
+            h5file.create_group(h5file.root, 'similarity_info', 'infos')
+            h5file.create_array(h5file.root, 'x', [1, 2, 3])
+
+    def test_a_failed_replace_leaves_no_half_sorted_copy(self):
+        with patch.object(ss, 'replace_with_retry', side_effect=PermissionError('held')):
+            with self.assertRaises(PermissionError):
+                ss.sort_db_file(self.path)
+        self.assertEqual(
+            [p.name for p in self.tmpdir.iterdir() if p.name.endswith('.sorting')], [])
+
+    def test_a_stale_sorting_file_is_removed_before_starting(self):
+        stale = self.path.with_name(self.path.name + '.sorting')
+        stale.write_bytes(b'junk from an interrupted run')
+        ss.sort_db_file(self.path)
+        self.assertFalse(stale.exists())
+        self.assertTrue(self.path.is_file())
 
 
 if __name__ == '__main__':
