@@ -65,6 +65,14 @@ class TestPapyrusDataset(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self._read_papyrus()
             self.skipTest('Papyrus++ has no stereochemistry (chiral) data')
+        try:
+            self._read_papyrus()
+        except FileNotFoundError as exc:
+            self.skipTest(f'Papyrus {self.version} is downloaded without this file: {exc}')
+        except ValueError as exc:
+            if 'not available locally' not in str(exc):
+                raise
+            self.skipTest(f'Papyrus {self.version} is not downloaded here')
 
     def _read_papyrus(self):
         return reader.read_papyrus(is3d=self.stereo, version=self.version, plusplus=self.plusplus,

@@ -133,9 +133,13 @@ class TestFeatureScaling(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             reg, _ = self._fit_regressor(X, y, X_valid, y_valid, scale=True, tmpdir=d)
             X_scaled = reg.scaler_.transform(X_valid.to_numpy(dtype='float32')).astype('float32')
+            # Same device as predict()
+            device = next(reg.module_.parameters()).device
             with nn_mod.torch.no_grad():
                 reg.module_.eval()
-                expected = reg.module_(nn_mod.torch.from_numpy(X_scaled)).numpy()
+                expected = reg.module_(
+                    nn_mod.torch.from_numpy(X_scaled).to(device),
+                ).cpu().numpy()
             actual = reg.predict(X_valid)
         np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
 
@@ -491,7 +495,8 @@ class TestMultiTaskMaskedLoss(unittest.TestCase):
             reg = MultiTaskNNRegressor(d, epochs=1)
             reg.set_architecture(4, 3)
             reg.initialize()
-            y_pred = nn_mod.torch.tensor([[1.0, 2.0, 3.0]])
+            # Predictions live on the module's device
+            y_pred = nn_mod.torch.tensor([[1.0, 2.0, 3.0]], device=reg.device)
             y_true = nn_mod.torch.tensor([[1.0, float('nan'), 5.0]])
             loss = reg.get_loss(y_pred, y_true.numpy())
         # column 1 (NaN) excluded: mean((1-1)**2, (3-5)**2) = 2.0
@@ -502,7 +507,7 @@ class TestMultiTaskMaskedLoss(unittest.TestCase):
             reg = MultiTaskNNRegressor(d, epochs=1)
             reg.set_architecture(4, 3)
             reg.initialize()
-            y_pred = nn_mod.torch.zeros((2, 3))
+            y_pred = nn_mod.torch.zeros((2, 3), device=reg.device)
             y_true = nn_mod.torch.full((2, 3), float('nan'))
             loss = reg.get_loss(y_pred, y_true.numpy())
         self.assertEqual(loss.item(), 0.0)

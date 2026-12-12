@@ -132,7 +132,9 @@ class TestConvertXzToParquet(unittest.TestCase):
                 raise OSError('simulated failure mid-write')
             return real_write_table(self, table, **kwargs)
 
+        # Pandas path
         with (
+            mock.patch.object(IO, '_x2p', None),
             mock.patch.object(pq.ParquetWriter, 'write_table', flaky_write_table),
             self.assertRaises(OSError),
         ):
@@ -144,6 +146,18 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertFalse(out_path.exists())
         # No stray temp files left behind either.
         self.assertEqual(list(Path(self._tmpdir.name).glob('crash.parquet*')), [])
+
+    @unittest.skipIf(IO._x2p is None, 'xz_to_parquet is not installed')
+    def test_failed_conversion_leaves_no_file_with_the_fast_converter(self):
+        xz_path = self._write_source('crash_fast.tsv.xz')
+        out_path = Path(self._tmpdir.name) / 'crash_fast.parquet'
+        with (
+            mock.patch.object(IO._x2p, 'convert', side_effect=OSError('simulated failure')),
+            self.assertRaises(OSError),
+        ):
+            IO.convert_xz_to_parquet(xz_path, out_path, separator='\t')
+        self.assertFalse(out_path.exists())
+        self.assertEqual(list(Path(self._tmpdir.name).glob('crash_fast.parquet*')), [])
 
     def test_null_values_override_disables_na_default(self):
         # Explicit null_values=[] must be respected as-is (e.g. so 'NA'
@@ -406,15 +420,22 @@ class _StubXzToParquet:
     class SchemaError(RuntimeError):
         pass
 
-    def __init__(self, row_totals=(), raise_schema_error=False):
+    class CsvParseError(RuntimeError):
+        pass
+
+    def __init__(self, row_totals=(), raise_schema_error=False, raise_parse_error=False):
         self.calls = []
         self._row_totals = row_totals
         self._raise_schema_error = raise_schema_error
+        self._raise_parse_error = raise_parse_error
 
     def convert(self, input_path, output_path, **kwargs):
         self.calls.append(kwargs)
         if self._raise_schema_error:
             raise self.SchemaError('file holds a column the schema does not name')
+        if self._raise_parse_error:
+            raise self.CsvParseError(
+                "value '0.5' of integer column 'value' (Int64) has non-zero decimals")
         callback = kwargs.get('progress')
         if callback is not None:
             for running_total in self._row_totals:
@@ -528,6 +549,25 @@ class TestConvertXzToParquetDispatch(unittest.TestCase):
         result = pl.read_parquet(self.out_path)
         self.assertEqual(result.height, 20)
         self.assertEqual(result.columns, ['connectivity', 'value'])
+
+    def test_parse_error_falls_back_instead_of_failing(self):
+        # Pandas widens the column instead
+        stub = _StubXzToParquet(raise_parse_error=True)
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(self.xz_path, self.out_path, separator='\t')
+        self.assertEqual(len(stub.calls), 1)
+        self.assertEqual(pl.read_parquet(self.out_path).height, 20)
+
+    def test_the_fallback_announces_one_restart(self):
+        # The caller's progress bar is reset exactly once.
+        resets = []
+        stub = _StubXzToParquet(row_totals=(10, 20), raise_schema_error=True)
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t',
+                on_reset=lambda: resets.append(True),
+            )
+        self.assertEqual(resets, [True])
 
 
 class TestPapyrusFileLabel(unittest.TestCase):

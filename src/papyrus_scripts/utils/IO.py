@@ -1430,13 +1430,11 @@ def convert_xz_to_parquet(
             progress=_on_tick,
             progress_interval=0.5,
         )
-    except _x2p.SchemaError:
-        # Let pandas infer the dtype
+    except (_x2p.SchemaError, _x2p.CsvParseError):
+        # Let pandas infer or widen the dtype
         if pbar is not None:
             pbar.close()
             pbar = None
-        if on_reset is not None:
-            on_reset()
         _convert_xz_to_parquet_pandas(input_file, output_file, **fallback_kwargs)
         return
     finally:

@@ -50,6 +50,13 @@ def tearDownModule():
             p.stop()
 
 
+def _terminate(process):
+    """Leave no worker behind."""
+    if process.is_alive():
+        process.terminate()
+        process.join(timeout=10)
+
+
 def make_version(key):
     pv = MagicMock()
     pv.pystow_path_key = key
@@ -1551,7 +1558,17 @@ class TestDownloadPapyrusConvertWorkerIntegration(unittest.TestCase):
             args=(task_queue, error_queue, progress_queue, True),
         )
         process.start()
-        process.join(timeout=60)
+        self.addCleanup(_terminate, process)
+
+        # Drain while it runs: a child does not exit until its queue is drained.
+        messages = []
+        deadline = time.monotonic() + 120
+        while process.is_alive() and time.monotonic() < deadline:
+            try:
+                messages.append(progress_queue.get(timeout=0.5))
+            except queue.Empty:
+                continue
+        process.join(timeout=30)
 
         self.assertEqual(process.exitcode, 0)
         self.assertIsNone(error_queue.get(timeout=5))
@@ -1559,8 +1576,7 @@ class TestDownloadPapyrusConvertWorkerIntegration(unittest.TestCase):
         self.assertTrue(parquet_path.is_file())
         self.assertEqual(pl.read_parquet(parquet_path).height, 2)
 
-        messages = []
-        while True:
+        while True:  # whatever it wrote just before exiting
             try:
                 messages.append(progress_queue.get(timeout=1))
             except queue.Empty:

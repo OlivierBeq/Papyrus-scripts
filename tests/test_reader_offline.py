@@ -330,13 +330,16 @@ class _ReaderOfflineTests:
         df = reader.read_molecular_descriptors(
             desc_type='fingerprint', is3d=False, version=VERSION, source_path=self.ROOT,
         )
-        self.assertEqual(df.schema['ECFP6_1'], pl.Int64)
+        # Bits are integers; their width depends on the converter.
+        self.assertTrue(df.schema['ECFP6_1'].is_integer())
+        self.assertTrue(set(df['ECFP6_1'].to_list()) <= {0, 1})
 
     def test_molecular_descriptors_fingerprint_3d_e3fp(self):
         df = reader.read_molecular_descriptors(
             desc_type='fingerprint', is3d=True, version=VERSION, source_path=self.ROOT,
         )
-        self.assertEqual(df.schema['E3FP_1'], pl.Int64)
+        self.assertTrue(df.schema['E3FP_1'].is_integer())
+        self.assertTrue(set(df['E3FP_1'].to_list()) <= {0, 1})
 
     def test_molecular_descriptors_ids_filter(self):
         df = reader.read_molecular_descriptors(
