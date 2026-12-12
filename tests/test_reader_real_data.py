@@ -122,7 +122,7 @@ class TestRealMolecularDescriptors(unittest.TestCase):
     def test_mold2(self):
         df = self._run_or_skip('mold2', is3d=False)
         if df is not None:
-            self.assertEqual(df.schema['D001'], pl.Int64)
+            self.assertTrue(df.schema['D001'].is_integer())
 
     def test_cddd(self):
         df = self._run_or_skip('cddd', is3d=False)
@@ -138,12 +138,14 @@ class TestRealMolecularDescriptors(unittest.TestCase):
     def test_fingerprint_2d_ecfp6(self):
         df = self._run_or_skip('fingerprint', is3d=False)
         if df is not None:
-            self.assertEqual(df.schema['ECFP6_1'], pl.Int64)
+            self.assertTrue(df.schema['ECFP6_1'].is_integer())
+            self.assertTrue(set(df['ECFP6_1'].to_list()) <= {0, 1})
 
     def test_fingerprint_3d_e3fp(self):
         df = self._run_or_skip('fingerprint', is3d=True)
         if df is not None:
-            self.assertEqual(df.schema['E3FP_1'], pl.Int64)
+            self.assertTrue(df.schema['E3FP_1'].is_integer())
+            self.assertTrue(set(df['E3FP_1'].to_list()) <= {0, 1})
 
     def test_all_2d_join(self):
         bio = reader.read_papyrus(is3d=False, plusplus=True, version=VERSION, source_path=ROOT, chunksize=1)

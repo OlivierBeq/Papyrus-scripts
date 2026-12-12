@@ -8,6 +8,10 @@ torch/skorch dependencies are not installed.
 """
 
 import functools
+import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -203,9 +207,34 @@ class TestDeviceOverride(unittest.TestCase):
             reg = SingleTaskNNRegressor(d, epochs=2)
         self.assertEqual(reg.device, nn_mod._default_device())
 
-    @unittest.skipIf(nn_mod.torch.cuda.is_available(), 'meaningful only when no GPU is present')
+    # An empty CUDA_VISIBLE_DEVICES doesn't hide GPUs on Windows, hence '-1'
+    @classmethod
+    def _without_a_gpu(cls) -> dict:
+        """Run _NO_GPU_CHILD once; return {scenario: outcome}."""
+        if not hasattr(cls, '_no_gpu_outcomes'):
+            repo = Path(__file__).resolve().parents[1]
+            env = {**os.environ, 'CUDA_VISIBLE_DEVICES': '-1',
+                   'PYTHONPATH': os.pathsep.join(filter(None, [str(repo), os.environ.get('PYTHONPATH')]))}
+            done = subprocess.run(
+                [sys.executable, '-c', _NO_GPU_CHILD], cwd=repo, env=env,
+                capture_output=True, text=True, timeout=300,
+            )
+            if done.returncode != 0:
+                raise AssertionError(f'child failed ({done.returncode}):\n{done.stderr[-3000:]}')
+            cls._no_gpu_outcomes = json.loads(done.stdout.strip().splitlines()[-1])
+        return cls._no_gpu_outcomes
+
+    def test_the_child_really_sees_no_gpu(self):
+        self.assertFalse(self._without_a_gpu()['cuda_available'])
+
     def test_requesting_cuda_when_unavailable_raises_at_fit(self):
-        # must fail loudly at fit(), not silently fall back to CPU
+        self.assertEqual(self._without_a_gpu()['constructor'], 'raised')
+
+    def test_set_params_cuda_after_construction_raises_at_fit(self):
+        self.assertEqual(self._without_a_gpu()['set_params'], 'raised')
+
+    @unittest.skipUnless(nn_mod.torch.cuda.is_available(), 'requires a CUDA GPU')
+    def test_requesting_cuda_where_there_is_one_trains_on_it(self):
         rng = _rng()
         X, y = pd.DataFrame(rng.random((12, 4))), pd.Series(rng.random(12))
         X_valid, y_valid = pd.DataFrame(rng.random((4, 4))), pd.Series(rng.random(4))
@@ -214,21 +243,38 @@ class TestDeviceOverride(unittest.TestCase):
                                         device='cuda', verbose=0)
             reg.set_architecture(4)
             reg.set_validation(X_valid, y_valid)
-            with self.assertRaises((RuntimeError, AssertionError)):
-                reg.fit(X, y)
+            reg.fit(X, y)
+            self.assertEqual(next(reg.module_.parameters()).device.type, 'cuda')
 
-    @unittest.skipIf(nn_mod.torch.cuda.is_available(), 'meaningful only when no GPU is present')
-    def test_set_params_cuda_after_construction_raises_at_fit(self):
-        rng = _rng()
-        X, y = pd.DataFrame(rng.random((12, 4))), pd.Series(rng.random(12))
-        X_valid, y_valid = pd.DataFrame(rng.random((4, 4))), pd.Series(rng.random(4))
-        with tempfile.TemporaryDirectory() as d:
+
+#: Fits with device='cuda' without a GPU, prints outcomes as JSON
+_NO_GPU_CHILD = '''
+import json, tempfile
+import numpy as np, pandas as pd, torch
+from src.papyrus_scripts.neuralnet import SingleTaskNNRegressor
+
+def fit(how):
+    rng = np.random.default_rng(0)
+    X, y = pd.DataFrame(rng.random((12, 4))), pd.Series(rng.random(12))
+    X_valid, y_valid = pd.DataFrame(rng.random((4, 4))), pd.Series(rng.random(4))
+    with tempfile.TemporaryDirectory() as d:
+        if how == 'constructor':
+            reg = SingleTaskNNRegressor(d, epochs=2, early_stop=2, hidden_layers=[4],
+                                        device='cuda', verbose=0)
+        else:
             reg = SingleTaskNNRegressor(d, epochs=2, early_stop=2, hidden_layers=[4], verbose=0)
             reg.set_params(device='cuda')
-            reg.set_architecture(4)
-            reg.set_validation(X_valid, y_valid)
-            with self.assertRaises((RuntimeError, AssertionError)):
-                reg.fit(X, y)
+        reg.set_architecture(4)
+        reg.set_validation(X_valid, y_valid)
+        try:
+            reg.fit(X, y)
+        except (RuntimeError, AssertionError):
+            return 'raised'
+        return 'trained on ' + next(reg.module_.parameters()).device.type
+
+print(json.dumps({'cuda_available': torch.cuda.is_available(),
+                  'constructor': fit('constructor'), 'set_params': fit('set_params')}))
+'''
 
 
 @unittest.skipUnless(TORCH_AVAILABLE, 'requires torch and skorch')
