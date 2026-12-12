@@ -2162,19 +2162,22 @@ class TestAddFingerprintToARealDatabase(unittest.TestCase):
         self.assertEqual(self._leftovers(), [])
 
     def test_disk_usage_estimate(self):
+        # File sizes vary with the HDF5 build
         engine = self._build('db.h5', [self.morgan])
         current = engine.h5_filename.stat().st_size
         usage = engine.fingerprint_disk_usage(self.atom_pair)
-        uncompressed = len(self.SMILES) * ss._fp_row_size(self.atom_pair.length)
+        n = len(self.SMILES)
+        uncompressed = n * ss._fp_row_size(self.atom_pair.length)
+        index = n * 16
         # Uncompressed, as an upper bound
-        self.assertGreaterEqual(usage.added, uncompressed)
-        # Two copies of the database exist at the peak, plus the new table.
-        self.assertGreaterEqual(usage.peak, 2 * current + uncompressed + usage.added)
+        self.assertEqual(usage.added, uncompressed + index)
+        # Grown working copy plus its sorted copy
+        self.assertEqual(usage.peak, (current + uncompressed + index) + (current + usage.added))
 
-        engine.add_fingerprint(self.atom_pair, self.sd_file, progress=False)
-        grown = engine.h5_filename.stat().st_size - current
-        # HDF5 overhead dominates with ten molecules
-        self.assertLess(grown, usage.added + 200_000)
+    def test_row_size_follows_the_fingerprint_length(self):
+        # fp_id and popcnt (int64 each) plus the bits, in 64-bit words.
+        self.assertEqual(ss._fp_row_size(256), 8 + 256 // 8 + 8)
+        self.assertEqual(ss._fp_row_size(2048), 8 + 2048 // 8 + 8)
 
     def test_a_wider_fingerprint_takes_more_space(self):
         engine = self._build('db.h5', [self.morgan])

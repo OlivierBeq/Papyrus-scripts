@@ -303,9 +303,7 @@ class PapyrusDataset:
             file downloaded for this dataset, and later for any descriptor
             fetched lazily through it, is converted to Parquet and the
             ``.xz`` original is deleted, matching :func:`~download.download_papyrus`)
-        :param disk_margin: safety margin passed to
-            :func:`~download.download_papyrus` for any download this
-            dataset triggers (default: 0.10)
+        :param disk_margin: fraction of the disk to keep free without asking (default: 0.10)
         :raises ValueError: if both *is3d* and *plusplus* are True (the 3D
             Papyrus++ combination does not exist)
         """
@@ -576,6 +574,7 @@ class PapyrusDataset:
             fp: Fingerprint | None = None,
             threshold: float = 0.7,
             cuda: bool = False,
+            force: bool = False,
     ) -> PapyrusDataset:
         """Keep samples with structures similar to any of the given SMILES.
 
@@ -585,11 +584,13 @@ class PapyrusDataset:
         :param fp: fingerprint type to use (default: :class:`~fingerprint.MorganFingerprint`)
         :param threshold: Tanimoto similarity threshold (default: 0.7)
         :param cuda: use GPU-accelerated search
+        :param force: add a missing *fp* to the database without asking
         """
         if fp is None:
             fp = MorganFingerprint()
         return self._fpsubsim2.keep_similar_molecules(smiles=smiles, fp=fp,
                                                       threshold=threshold, cuda=cuda,
+                                                      force=force,
                                                       )
 
     def keep_dissimilar_molecules(
@@ -598,6 +599,7 @@ class PapyrusDataset:
             fp: Fingerprint | None = None,
             threshold: float = 0.7,
             cuda: bool = False,
+            force: bool = False,
     ) -> PapyrusDataset:
         """Keep samples with structures **not** similar to any of the given SMILES.
 
@@ -607,11 +609,13 @@ class PapyrusDataset:
         :param fp: fingerprint type to use (default: :class:`~fingerprint.MorganFingerprint`)
         :param threshold: Tanimoto similarity threshold (default: 0.7)
         :param cuda: use GPU-accelerated search
+        :param force: add a missing *fp* to the database without asking
         """
         if fp is None:
             fp = MorganFingerprint()
         return self._fpsubsim2.keep_dissimilar_molecules(smiles=smiles, fp=fp,
                                                          threshold=threshold, cuda=cuda,
+                                                         force=force,
                                                          )
 
     def keep_substructure_molecules(self, smiles: str | list[str]) -> PapyrusDataset:
@@ -945,6 +949,8 @@ class _FilterSpec:
     required: frozenset = field(default_factory=frozenset)
     #: optional callable(self, call kwargs) run before delegating
     pre_hook: Callable[[Any, Mapping[str, Any]], None] | None = None
+    #: extra keyword-only parameters passed to pre_hook only
+    hook_params: tuple[inspect.Parameter, ...] = ()
 
 
 def _build_filter_method(spec: _FilterSpec) -> Callable:
@@ -966,6 +972,8 @@ def _build_filter_method(spec: _FilterSpec) -> Callable:
         elif local_name in spec.required:
             default = inspect.Parameter.empty
         params.append(p.replace(name=local_name, default=default, annotation=annotation))
+    params.extend(spec.hook_params)
+    hook_only = {p.name for p in spec.hook_params}
 
     new_sig = inspect.Signature(params, return_annotation='PapyrusDataset')
 
@@ -973,14 +981,18 @@ def _build_filter_method(spec: _FilterSpec) -> Callable:
         bound = new_sig.bind(self, *args, **kwargs)
         bound.apply_defaults()
         call_kwargs = {}
+        hook_kwargs = {}
         for local_name, value in bound.arguments.items():
             if local_name == 'self':
+                continue
+            if local_name in hook_only:
+                hook_kwargs[local_name] = value
                 continue
             if local_name in spec.optional_defaults and value is None:
                 value = spec.optional_defaults[local_name]()
             call_kwargs[spec.renames.get(local_name, local_name)] = value
         if spec.pre_hook is not None:
-            spec.pre_hook(self, call_kwargs)
+            spec.pre_hook(self, {**call_kwargs, **hook_kwargs})
         # After the hook, which may set the database path
         call_kwargs.update({tname: getattr(self, attr) for tname, attr in spec.context.items()})
         # Re-resolve preprocess.<target_name> at call time (not the `target`
@@ -1128,20 +1140,25 @@ class PapyrusDataFilter:
             ...
 
 
+#: Add a missing fingerprint without asking
+_FORCE_PARAM = inspect.Parameter('force', inspect.Parameter.KEYWORD_ONLY, default=False, annotation='bool')
+
 _FPSUBSIM2_SPECS = [
     _FilterSpec(
         target_name='keep_similar', name='keep_similar_molecules',
         renames={'smiles': 'molecule_smiles', 'fp': 'fingerprint'},
         context={'fpsubsim2_file': 'path'},
         optional_defaults={'fp': lambda: MorganFingerprint()},
-        pre_hook=lambda self, kwargs: self._ensure_loaded(kwargs['fingerprint']),
+        pre_hook=lambda self, kwargs: self._ensure_loaded(kwargs['fingerprint'], force=kwargs['force']),
+        hook_params=(_FORCE_PARAM,),
     ),
     _FilterSpec(
         target_name='keep_dissimilar', name='keep_dissimilar_molecules',
         renames={'smiles': 'molecule_smiles', 'fp': 'fingerprint'},
         context={'fpsubsim2_file': 'path'},
         optional_defaults={'fp': lambda: MorganFingerprint()},
-        pre_hook=lambda self, kwargs: self._ensure_loaded(kwargs['fingerprint']),
+        pre_hook=lambda self, kwargs: self._ensure_loaded(kwargs['fingerprint'], force=kwargs['force']),
+        hook_params=(_FORCE_PARAM,),
     ),
     _FilterSpec(
         target_name='keep_substructure', name='keep_substructure_molecules',
@@ -1293,8 +1310,8 @@ class FPSubSim2Engine:
                 keep_xz=self.papyrus_params['keep_original_files'],
             )
 
-    def _ensure_loaded(self, fingerprint: Fingerprint | None = None) -> None:
-        """Create the database if needed, load it and offer to add *fingerprint* if missing."""
+    def _ensure_loaded(self, fingerprint: Fingerprint | None = None, force: bool = False) -> None:
+        """Create the database if needed, load it and add *fingerprint* if missing."""
         if fingerprint is not None:
             if self.path is None:
                 self.path = self._resolve_path()
@@ -1306,10 +1323,10 @@ class FPSubSim2Engine:
         self.create_fp_subsim_search()
         self.fpsubsim2.load(fpsubsim_path=self.path)
         if fingerprint is not None and repr(fingerprint) not in self.fpsubsim2.available_fingerprints:
-            self._offer_to_add_fingerprint(fingerprint)
+            self._add_missing_fingerprint(fingerprint, force=force)
 
-    def _offer_to_add_fingerprint(self, fingerprint: Fingerprint) -> None:
-        """Ask whether to add *fingerprint* to the database, and add it if so."""
+    def _add_missing_fingerprint(self, fingerprint: Fingerprint, force: bool = False) -> None:
+        """Add *fingerprint* to the database, asking first unless *force*."""
         missing = preprocess._missing_fingerprint_message(
             fingerprint, self.fpsubsim2.available_fingerprints,
         )
@@ -1317,41 +1334,62 @@ class FPSubSim2Engine:
         folder = Path(self.path).parent
         free = IO.get_disk_space(folder)
         size = tqdm.format_sizeof
+        sizes = [
+            f'Available: {size(free)}B',
+            f'Required:  up to {size(usage.peak)}B, while it is added',
+            f'Remaining: {size(free - usage.peak)}B, at the lowest point',
+            f'Database:  grows by up to {size(usage.added)}B',
+        ]
         if free - usage.peak <= 0:
             download._print_banner(
                 '🚫', 'Not enough disk space',
                 f'Adding the {fingerprint.name} fingerprint would leave no space on disk.',
-                f'Available: {size(free)}B',
-                f'Required:  {size(usage.peak)}B',
+                *sizes,
             )
             raise ValueError(f'{missing}. There is not enough disk space to add it.')
-        lines = [
-            f'The FPSubSim2 database has no {fingerprint.name} fingerprints. They '
-            'can be added to it, which computes them for every molecule.',
-            f'Available: {size(free)}B',
-            f'The database grows by up to {size(usage.added)}B, and needs up to '
-            f'{size(usage.peak)}B free while they are added.',
-        ]
         disk_margin = self.papyrus_params['disk_margin']
-        if not IO.enough_disk_space(folder, usage.peak, disk_margin):
-            lines.append(
-                f'⚠️ This leaves less than the {disk_margin:.0%} of disk space '
-                'normally kept free as a safety margin.',
+        margin_kept = IO.enough_disk_space(folder, usage.peak, disk_margin)
+        margin_line = (
+            f'⚠️ Less than the {disk_margin:.0%} of disk space kept free as a '
+            'safety margin (disk_margin) would be left.'
+        )
+
+        if not force:
+            download._print_banner(
+                '🧬', f'Add the {fingerprint.name} fingerprint?',
+                f'The FPSubSim2 database has no {fingerprint.name} fingerprints. '
+                'They can be added to it, which computes them for every molecule.',
+                *sizes,
+                *([] if margin_kept else [margin_line]),
             )
-        download._print_banner('🧬', f'Add the {fingerprint.name} fingerprint?', *lines)
-        try:
-            answer = input('Add it to the database (Y/N): ')
-        except EOFError:
-            # No one to ask: decline
-            answer = ''
-        if answer.strip().upper() not in ('Y', 'YES'):
-            raise ValueError(f'{missing}. Adding it was declined.')
+            if not self._confirmed('Add it to the database (Y/N): '):
+                raise ValueError(f'{missing}. Adding it was declined.')
+        elif not margin_kept:
+            download._print_banner(
+                '⚠️', f'Low disk space after adding the {fingerprint.name} fingerprint',
+                margin_line, *sizes,
+            )
+            if not self._confirmed('Add it anyway (Y/N): '):
+                raise ValueError(
+                    f'{missing}. Adding it was declined: it would leave less '
+                    f'than the {disk_margin:.0%} disk margin free.',
+                )
         self._ensure_structures()
         sd_file, total = subsim_search.papyrus_structures_file(
             self.papyrus_params['version'], self.papyrus_params['is3d'],
             self.papyrus_params['source_path'],
         )
         self.fpsubsim2.add_fingerprint(fingerprint, sd_file, progress=True, total=total)
+
+    @staticmethod
+    def _confirmed(question: str) -> bool:
+        """Ask *question*; True only for a yes, False if no input can be read."""
+        try:
+            answer = input(question)
+        except EOFError:
+            # Non-interactive run
+            return False
+        return answer.strip().upper() in ('Y', 'YES')
 
     def _set_data(
             self,
@@ -1376,14 +1414,14 @@ class FPSubSim2Engine:
     if TYPE_CHECKING:
         def keep_similar_molecules(
                 self, smiles: str | list[str], fp: Fingerprint | None = None,
-                threshold: float = 0.7, cuda: bool = False,
+                threshold: float = 0.7, cuda: bool = False, *, force: bool = False,
         ) -> PapyrusDataset:
             """Keep only rows associated to molecules similar to the query."""
             ...
 
         def keep_dissimilar_molecules(
                 self, smiles: str | list[str], fp: Fingerprint | None = None,
-                threshold: float = 0.7, cuda: bool = False,
+                threshold: float = 0.7, cuda: bool = False, *, force: bool = False,
         ) -> PapyrusDataset:
             """Keep only rows associated to molecules **not** similar to the query."""
             ...

@@ -12,6 +12,7 @@ import contextlib
 import inspect
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +21,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import polars as pl
 import prodec
+from tqdm.auto import tqdm
 
 from src.papyrus_scripts import oop as oop_mod
 from src.papyrus_scripts import subsim_search
@@ -1331,9 +1333,14 @@ class TestFPSubSim2EngineDirectMethods(unittest.TestCase):
 
 
 class TestSimilaritySearchOffersToAddAMissingFingerprint(unittest.TestCase):
-    """A missing fingerprint is offered, with its disk space, before it is added."""
+    #: made-up disk and estimate; only their proportions matter
+    DISK = 500 * 1024 ** 3
+    PEAK = 2 * 1024 ** 3
+    ADDED = 300 * 1024 ** 2
 
-    GiB = 1024 ** 3
+    def _leave_free(self, fraction: float) -> None:
+        """Leave *fraction* of the disk free after the peak."""
+        self.free = self.PEAK + int(fraction * self.DISK)
 
     def setUp(self):
         fpsubsim2_class_patch = patch('src.papyrus_scripts.oop.subsim_search.FPSubSim2')
@@ -1353,16 +1360,17 @@ class TestSimilaritySearchOffersToAddAMissingFingerprint(unittest.TestCase):
         db = self.engine.fpsubsim2
         db.available_fingerprints = {repr(self.morgan): self.morgan}
         db.fingerprint_disk_usage.return_value = subsim_search.FingerprintDiskUsage(
-            added=300 * 1024 ** 2, peak=2 * self.GiB,
+            added=self.ADDED, peak=self.PEAK,
         )
-        self.free = 100 * self.GiB
-        for target, value in (
-            ('src.papyrus_scripts.oop.IO.get_disk_space', lambda folder: self.free),
-            ('src.papyrus_scripts.oop.IO.enough_disk_space', lambda folder, required, margin: True),
-        ):
-            p = patch(target, side_effect=value)
-            p.start()
-            self.addCleanup(p.stop)
+        # Well above the 10% margin by default
+        self._leave_free(0.50)
+        disk = patch(
+            'src.papyrus_scripts.utils.IO.shutil.disk_usage',
+            side_effect=lambda folder: shutil._ntuple_diskusage(
+                self.DISK, self.DISK - self.free, self.free),
+        )
+        disk.start()
+        self.addCleanup(disk.stop)
         self.structures = patch(
             'src.papyrus_scripts.oop.subsim_search.papyrus_structures_file',
             return_value=(Path('structures.sd.parquet'), 1234),
@@ -1373,7 +1381,7 @@ class TestSimilaritySearchOffersToAddAMissingFingerprint(unittest.TestCase):
         self.ensure_structures = ensure.start()
         self.addCleanup(ensure.stop)
 
-    def _search(self, answer, method='keep_similar_molecules', fp=None):
+    def _search(self, answer, method='keep_similar_molecules', fp=None, **kwargs):
         """Run *method* with *answer* typed at the prompt; return (stdout, input mock)."""
         stdout = io.StringIO()
         if isinstance(answer, str):
@@ -1383,11 +1391,23 @@ class TestSimilaritySearchOffersToAddAMissingFingerprint(unittest.TestCase):
         with (
             patch('builtins.input', input_mock),
             patch(f'src.papyrus_scripts.oop.preprocess.{method.replace("_molecules", "")}',
-                  return_value=pl.DataFrame()),
+                  return_value=pl.DataFrame()) as target,
             contextlib.redirect_stdout(stdout),
         ):
-            getattr(self.dataset, method)('c1ccccc1', fp=fp or self.atom_pair)
+            getattr(self.dataset, method)('c1ccccc1', fp=fp or self.atom_pair, **kwargs)
+        # force never reaches preprocess.py
+        self.assertNotIn('force', target.call_args.kwargs)
         return stdout.getvalue(), input_mock
+
+    def _search_refused(self, answer, **kwargs):
+        """Like _search, expecting a refusal; return (message, stdout, input mock)."""
+        stdout = io.StringIO()
+        input_mock = MagicMock(return_value=answer)
+        with patch('builtins.input', input_mock), contextlib.redirect_stdout(stdout), \
+                self.assertRaises(ValueError) as caught:
+            self.dataset.keep_similar_molecules('c1ccccc1', fp=self.atom_pair, **kwargs)
+        self.engine.fpsubsim2.add_fingerprint.assert_not_called()
+        return str(caught.exception), stdout.getvalue(), input_mock
 
     def test_approval_adds_the_fingerprint_from_the_structure_file(self):
         out, asked = self._search('Y')
@@ -1407,10 +1427,11 @@ class TestSimilaritySearchOffersToAddAMissingFingerprint(unittest.TestCase):
     def test_the_prompt_states_the_disk_space(self):
         out, _ = self._search('Y')
         self.assertIn('AtomPair', out)
-        # tqdm sizes are decimal
-        self.assertIn('grows by up to 315MB', out)
-        self.assertIn('needs up to 2.15GB free', out)
-        self.assertIn('Available: 107GB', out)
+        size = tqdm.format_sizeof  # what the banner formats with
+        self.assertIn(f'Available: {size(self.free)}B', out)
+        self.assertIn(f'Required:  up to {size(self.PEAK)}B', out)
+        self.assertIn(f'Remaining: {size(self.free - self.PEAK)}B', out)
+        self.assertIn(f'Database:  grows by up to {size(self.ADDED)}B', out)
         self.assertNotIn('safety margin', out)
 
     def test_refusing_raises_what_was_raised_before(self):
@@ -1444,20 +1465,80 @@ class TestSimilaritySearchOffersToAddAMissingFingerprint(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             self.dataset.keep_similar_molecules('c1ccccc1', fp=self.atom_pair)
 
-    def test_low_disk_space_is_warned_about_but_still_asked(self):
-        with patch('src.papyrus_scripts.oop.IO.enough_disk_space', return_value=False):
-            out, asked = self._search('Y')
-        self.assertIn('safety margin', out)
-        asked.assert_called_once()
+    def test_low_disk_space_is_warned_about_in_the_one_question(self):
+        self._leave_free(0.09)  # under the default 10% margin
+        out, asked = self._search('Y')
+        self.assertIn('10% of disk space kept free as a safety margin', out)
+        asked.assert_called_once()  # not a second question about the disk
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
 
     def test_without_room_for_it_nothing_is_asked(self):
-        self.free = 1 * self.GiB  # less than the 2 GiB peak
-        with patch('builtins.input') as asked, self.assertRaises(ValueError) as caught, \
-                contextlib.redirect_stdout(io.StringIO()):
-            self.dataset.keep_similar_molecules('c1ccccc1', fp=self.atom_pair)
-        self.assertIn('not enough disk space', str(caught.exception))
+        self.free = self.PEAK // 2  # not even room for the peak
+        for force in (False, True):
+            with self.subTest(force=force):
+                message, _, asked = self._search_refused('Y', force=force)
+                self.assertIn('not enough disk space', message)
+                asked.assert_not_called()
+
+    def test_force_adds_without_asking(self):
+        out, asked = self._search('N', force=True)  # 'N' would refuse, were it asked
         asked.assert_not_called()
-        self.engine.fpsubsim2.add_fingerprint.assert_not_called()
+        self.assertEqual(out, '')
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_force_works_for_dissimilar_search_too(self):
+        _, asked = self._search('N', method='keep_dissimilar_molecules', force=True)
+        asked.assert_not_called()
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_force_is_keyword_only_on_the_engine_and_defaults_to_asking(self):
+        params = inspect.signature(FPSubSim2Engine.keep_similar_molecules).parameters
+        self.assertEqual(params['force'].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIs(params['force'].default, False)
+        self.assertIs(inspect.signature(PapyrusDataset.keep_similar_molecules).parameters['force'].default, False)
+
+    def test_force_still_respects_the_disk_margin_like_a_download(self):
+        self._leave_free(0.09)
+        out, asked = self._search('Y', force=True)
+        asked.assert_called_once_with('Add it anyway (Y/N): ')
+        self.assertIn('Low disk space', out)
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_force_below_the_margin_can_still_be_declined(self):
+        self._leave_free(0.09)
+        message, _, _ = self._search_refused('N', force=True)
+        self.assertIn("does not contain fingerprint 'AtomPair'", message)
+        self.assertIn('10% disk margin', message)
+
+    def test_the_datasets_own_disk_margin_is_used(self):
+        self._leave_free(0.07)  # under 10% (the default), above 5%
+        self.dataset.papyrus_params['disk_margin'] = 0.05
+        out, asked = self._search('N', force=True)
+        asked.assert_not_called()
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_a_stricter_disk_margin_asks_sooner(self):
+        self._leave_free(0.20)  # respects 10%, not 25%
+        self.dataset.papyrus_params['disk_margin'] = 0.25
+        out, asked = self._search('Y', force=True)
+        asked.assert_called_once_with('Add it anyway (Y/N): ')
+        self.assertIn('25%', out)
+
+    def test_a_zero_disk_margin_never_asks_about_the_disk(self):
+        self._leave_free(0.001)  # next to nothing, but room for the peak
+        self.dataset.papyrus_params['disk_margin'] = 0.0
+        _, asked = self._search('N', force=True)
+        asked.assert_not_called()
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_the_constructor_hands_its_disk_margin_to_the_search(self):
+        with patch('src.papyrus_scripts.oop._PapyrusSource'):
+            dataset = PapyrusDataset(version='2022.04.2', disk_margin=0.0)
+        engine = dataset._fpsubsim2
+        self.assertEqual(engine.papyrus_params['disk_margin'], 0.0)
+        # and on to filtered datasets
+        filtered = dataset.keep_quality('high')
+        self.assertEqual(filtered._fpsubsim2.papyrus_params['disk_margin'], 0.0)
 
     def test_a_new_database_is_built_with_the_fingerprint_asked_for(self):
         Path(self.engine.path).unlink()
