@@ -401,6 +401,8 @@ def _rows_needed(root: Path, links: dict) -> tuple[dict[str, int], list[str]]:
                                            source_path=root).with_row_index('_row')
                 rows = SAMPLE_SIZE
                 for scenario in SCENARIOS.values():
+                    if not scenario.applies(stereo, plusplus):
+                        continue
                     found = scenario.chain(data, proteins)
                     if isinstance(found, pl.LazyFrame):
                         found = found.collect()

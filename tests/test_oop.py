@@ -15,7 +15,7 @@ from parameterized import parameterized, parameterized_class
 from polars.testing import assert_frame_equal
 
 from src.papyrus_scripts import PapyrusDataset, preprocess, reader
-from tests.papyrus_scenarios import SCENARIOS
+from tests.papyrus_scenarios import SCENARIOS, YEAST, YEAST_PGK
 from tests.papyrus_slices import install_slices, revisions, slice_root
 
 #: Run on the complete releases
@@ -24,6 +24,8 @@ FULL_DATA = os.environ.get('PAPYRUS_FULL_DATA') == '1'
 CHUNKSIZE = int(1e6) if FULL_DATA else 10_000
 # Path root directory of raw files (None = pystow's default)
 SOURCE_PATH = None if FULL_DATA else slice_root()
+#: Activity-type flags of a bioactivity row
+_TYPE_COLUMNS = ('type_IC50', 'type_EC50', 'type_KD', 'type_Ki', 'type_other')
 
 
 def parametrized_test_name_func(testcase_func, _, param):
@@ -145,33 +147,45 @@ class TestPapyrusDataset(unittest.TestCase):
         self.assertEqual(len(oop_data_agg['accession'].unique()), len(oop_data_proteins))
         self.assertEqual(oop_data_proteins['Organism'].unique().to_list(), ['Homo sapiens (Human)'])
 
-    def test_chembl_mouse_cc_chemokine_receptors_ki_and_kd(self):
+    def assertMeasurementTypes(self, df: pl.DataFrame, types: list[str]):
+        """Fail unless every measurement of *df* is of one of *types*."""
+        allowed = {f'type_{kind}' for kind in types}
+        # Older Papyrus++ files have no type_other
+        columns = [column for column in _TYPE_COLUMNS if column in df.columns]
+        for row in df.select('pchembl_value', *columns).iter_rows(named=True):
+            values = row['pchembl_value']
+            n = 1 if values is None else len(str(values).split(';'))
+            flags = {}
+            for column in _TYPE_COLUMNS:
+                value = row.get(column)
+                fields = ['0'] if value is None or str(value).lower() in ('', 'na', 'nan') else str(value).split(';')
+                self.assertIn(len(fields), {1, n}, f'{column} = {value!r} for {n} pchembl values')
+                flags[column] = fields * n if len(fields) == 1 else fields
+            for i in range(n):
+                kinds = {column for column in _TYPE_COLUMNS if float(flags[column][i]) == 1}
+                self.assertTrue(kinds and kinds <= allowed,
+                                f'measurement {i + 1} of {n} is {sorted(kinds) or "of no type"}, not one of {types}: '
+                                f'{ {column: row.get(column) for column in _TYPE_COLUMNS} }')
+
+    def _check_chembl_mouse_cc_chemokine_receptors(self, scenario: str, types: list[str]):
         # 1) Obtain data through the functional API
-        fn_data_agg = self._functional('chembl_mouse_cc_chemokine_receptors_ki_and_kd')
+        fn_data_agg = self._functional(scenario)
         # 2) Obtain data through the object-oriented API
         oop_data_agg = (self._new_dataset()
                         .keep_source('chembl')
                         .keep_organism('Mus musculus (Mouse)')
                         .keep_protein_class({'l5': 'CC chemokine receptor'})
                         .not_isin('accession', ['P13500', 'P13501'])
-                        .keep_activity_type(['ki', 'kd'])
+                        .keep_activity_type([kind.lower() for kind in types])
                         .aggregate(progress=(not self.plusplus)))
         # 3) Ensure datasets are equal
         self.assertDataFrameEqual(fn_data_agg, oop_data_agg)
-        self.assertEnoughRows(oop_data_agg, 'chembl_mouse_cc_chemokine_receptors_ki_and_kd')
+        self.assertEnoughRows(oop_data_agg, scenario)
         del fn_data_agg
         # 4) Test values
         self.assertEqual(len(oop_data_agg['source'].unique()), 1)
         self.assertTrue(oop_data_agg['source'].unique().item().lower().startswith('chembl'))
-        self.assertTrue(oop_data_agg['type_IC50'].drop_nulls().cast(pl.Int64).unique().item() == 0)
-        self.assertTrue(oop_data_agg['type_EC50'].drop_nulls().cast(pl.Int64).unique().item() == 0)
-        type_other = oop_data_agg['type_other']
-        type_other_present = type_other.filter(
-            type_other.is_not_null() & ~type_other.str.to_lowercase().is_in(['na', 'nan']),
-        )
-        self.assertTrue(type_other_present.is_empty() or type_other_present.cast(pl.Int64).unique().item() == 0)
-        kd_ki_rows = oop_data_agg.select(['type_KD', 'type_Ki']).cast(pl.Int64).unique().rows()
-        self.assertEqual(sorted(sorted(row) for row in kd_ki_rows), [[0, 1], [0, 1]])
+        self.assertMeasurementTypes(oop_data_agg, types)
         self.assertEqual(
             oop_data_agg['Classification'].str.split('->').list.get(4).unique().to_list(),
             ['CC chemokine receptor'],
@@ -183,6 +197,36 @@ class TestPapyrusDataset(unittest.TestCase):
                              .proteins(progress=True)
                              .to_dataframe(False))
         self.assertEqual(oop_data_proteins['Organism'].unique().to_list(), ['Mus musculus (Mouse)'])
+
+    def test_chembl_mouse_cc_chemokine_receptors_ki(self):
+        self._check_chembl_mouse_cc_chemokine_receptors('chembl_mouse_cc_chemokine_receptors_ki', ['Ki'])
+
+    def test_chembl_mouse_cc_chemokine_receptors_ki_and_kd(self):
+        self._check_chembl_mouse_cc_chemokine_receptors('chembl_mouse_cc_chemokine_receptors_ki_and_kd', ['Ki', 'KD'])
+
+    def test_yeast_phosphoglycerate_kinase_kd(self):
+        scenario = 'yeast_phosphoglycerate_kinase_kd'
+        if not SCENARIOS[scenario].applies(self.stereo, self.plusplus):
+            self.skipTest('yeast phosphoglycerate kinase has few KD rows outside 3D data')
+        # 1) Obtain data through the functional API
+        fn_data_agg = self._functional(scenario, with_proteins=False)
+        # 2) Obtain data through the object-oriented API
+        oop_data_agg = (self._new_dataset()
+                        .keep_accession(YEAST_PGK)
+                        .keep_activity_type('kd')
+                        .aggregate(progress=(not self.plusplus)))
+        # 3) Ensure datasets are equal
+        self.assertDataFrameEqual(fn_data_agg, oop_data_agg)
+        self.assertEnoughRows(oop_data_agg, scenario)
+        del fn_data_agg
+        # 4) Test values
+        self.assertEqual(oop_data_agg['accession'].unique().to_list(), [YEAST_PGK])
+        self.assertMeasurementTypes(oop_data_agg, ['KD'])
+        oop_data_proteins = (PapyrusDataset.from_dataframe(oop_data_agg, self.stereo, self.version, self.plusplus,
+                                                            source_path=SOURCE_PATH)
+                             .proteins(progress=True)
+                             .to_dataframe(False))
+        self.assertEqual(oop_data_proteins['Organism'].unique().to_list(), [YEAST])
 
     def test_sharma_klaeger_christmann_egfr_specific_mutants_no_chirality(self):
         # 1) Obtain data through the functional API

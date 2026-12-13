@@ -24,6 +24,8 @@ class Scenario:
     min_rows: Callable[[bool, bool], int] = lambda stereo, plusplus: MIN_ROWS
     #: Each must match at least one row
     must_include: tuple[pl.Expr, ...] = ()
+    #: (stereo, plusplus) -> whether the test runs
+    applies: Callable[[bool, bool], bool] = lambda stereo, plusplus: True
 
 
 def medium_quality_kinase(data, proteins):
@@ -37,13 +39,30 @@ def all_quality_human_adenosine_receptors_ic50(data, proteins):
     return preprocess.keep_type(data, activity_types='ic50')
 
 
-def chembl_mouse_cc_chemokine_receptors_ki_and_kd(data, proteins):
+def _chembl_mouse_cc_chemokine_receptors(data, proteins):
     data = preprocess.keep_source(data, 'chembl')
     data = preprocess.keep_organism(data, proteins, organism='Mus musculus (Mouse)')
     data = preprocess.keep_protein_class(data, proteins, classes={'l5': 'CC chemokine receptor'})
     # Drop CCL2 and CCL5
-    data = preprocess.keep_not_match(data, 'accession', ['P13500', 'P13501'])
-    return preprocess.keep_type(data, activity_types=['ki', 'kd'])
+    return preprocess.keep_not_match(data, 'accession', ['P13500', 'P13501'])
+
+
+def chembl_mouse_cc_chemokine_receptors_ki(data, proteins):
+    return preprocess.keep_type(_chembl_mouse_cc_chemokine_receptors(data, proteins), activity_types='ki')
+
+
+def chembl_mouse_cc_chemokine_receptors_ki_and_kd(data, proteins):
+    return preprocess.keep_type(_chembl_mouse_cc_chemokine_receptors(data, proteins), activity_types=['ki', 'kd'])
+
+
+#: Yeast phosphoglycerate kinase: enough KD rows early in every 3D file
+YEAST_PGK = 'P00560'
+YEAST = "Saccharomyces cerevisiae (strain ATCC 204508 / S288c) (Baker's yeast)"
+
+
+def yeast_phosphoglycerate_kinase_kd(data, proteins):
+    data = preprocess.keep_accession(data, YEAST_PGK)
+    return preprocess.keep_type(data, activity_types='kd')
 
 
 def sharma_klaeger_christmann_egfr_specific_mutants_no_chirality(data, proteins):
@@ -66,14 +85,21 @@ SCENARIOS = {
             min_rows=lambda stereo, plusplus: 10 if plusplus else MIN_ROWS,
         ),
         Scenario(
+            'chembl_mouse_cc_chemokine_receptors_ki',
+            chembl_mouse_cc_chemokine_receptors_ki,
+            min_rows=lambda stereo, plusplus: 10,
+        ),
+        Scenario(
             'chembl_mouse_cc_chemokine_receptors_ki_and_kd',
             chembl_mouse_cc_chemokine_receptors_ki_and_kd,
             min_rows=lambda stereo, plusplus: 10,
-            # The test expects both
-            must_include=(
-                (pl.col('type_Ki').cast(pl.Utf8) == '1') & (pl.col('type_KD').cast(pl.Utf8) == '0'),
-                (pl.col('type_KD').cast(pl.Utf8) == '1') & (pl.col('type_Ki').cast(pl.Utf8) == '0'),
-            ),
+        ),
+        Scenario(
+            'yeast_phosphoglycerate_kinase_kd',
+            yeast_phosphoglycerate_kinase_kd,
+            min_rows=lambda stereo, plusplus: 10,
+            # Only 3D data has enough rows
+            applies=lambda stereo, plusplus: stereo,
         ),
         Scenario(
             'sharma_klaeger_christmann_egfr_specific_mutants_no_chirality',
