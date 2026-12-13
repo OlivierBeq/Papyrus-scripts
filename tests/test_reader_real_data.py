@@ -11,6 +11,7 @@ import os
 import unittest
 
 import polars as pl
+import pyarrow.parquet as pq
 from parameterized import parameterized_class
 
 from src.papyrus_scripts import reader
@@ -68,9 +69,14 @@ class TestRealBioactivities(_RealDataTestCase):
             self.assertIn(col, df.columns)
         if 'pchembl_value_Mean' in df.columns:
             self.assertEqual(df.schema['pchembl_value_Mean'], pl.Float64)
-        n_expected = IO.get_num_rows_in_file(
-            'bioactivities', is3D=False, plusplus=True, version=self.version, root_folder=ROOT,
-        )
+        if REAL_VERSION and self.version < '2024':
+            # data_size.json is wrong for older Papyrus++
+            folder = IO.papyrus_version_module(IO.PapyrusVersion(version=self.version), root_folder=ROOT).base
+            n_expected = sum(pq.ParquetFile(f).metadata.num_rows for f in folder.glob('*++*.parquet'))
+        else:
+            n_expected = IO.get_num_rows_in_file(
+                'bioactivities', is3D=False, plusplus=True, version=self.version, root_folder=ROOT,
+            )
         self.assertEqual(df.height, n_expected)
 
     def test_full_2d(self):
