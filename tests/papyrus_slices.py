@@ -4,19 +4,23 @@
 
     python -m tests.papyrus_slices           # download and install the slices
     python -m tests.papyrus_slices download  # only download them
-    python -m tests.papyrus_slices measure   # work out SLICE_BYTES again
+    python -m tests.papyrus_slices measure --missing-only --write  # measure new files
 
 PAPYRUS_SLICE_CACHE and PAPYRUS_SLICE_ROOT set where slices are kept and installed.
 """
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import copy
+import datetime
 import hashlib
 import io
 import json
 import lzma
 import os
+import re
 import shutil
 import sys
 import time
@@ -28,9 +32,11 @@ from unittest.mock import patch
 import requests
 
 from src.papyrus_scripts import download
-from src.papyrus_scripts.utils.IO import new_session
+from src.papyrus_scripts.utils.IO import PapyrusVersion, new_session
 
 LINKS_FILE = Path(__file__).resolve().parent.parent / 'src' / 'papyrus_scripts' / 'utils' / 'links.json'
+#: Slice size of each file, by sha256.
+SLICE_TABLE_FILE = Path(__file__).resolve().parent / 'data' / 'slice_bytes.json'
 
 #: Small files, taken whole.
 WHOLE_FTYPES = frozenset({'readme', 'requirements', 'license', 'proteins'})
@@ -46,9 +52,53 @@ PROTEIN_SAMPLE_SIZE = 5
 #: xz preset of the re-packed slices.
 _PRESET = 3
 
-#: Compressed bytes taken from each sliced file, by sha256.
-SLICE_BYTES: dict[str, int] = {
+#: Sort key of the files sorted by molecule
+SORTED_KEYS = {
+    **{ftype: 'connectivity' for ftype in ('papyrus++', '2D_papyrus', '2D_structures', '2D_mold2', '2D_cddd',
+                                           '2D_mordred', '2D_fingerprint')},
+    **{ftype: 'InChIKey' for ftype in ('3D_structures', '3D_mordred', '3D_fingerprint')},
 }
+#: Columns the tests rely on
+REQUIRED_COLUMNS = {
+    **{ftype: ('Activity_ID', 'Quality', 'source', 'target_id', 'accession', 'InChIKey', 'pchembl_value',
+               'type_IC50', 'type_EC50', 'type_KD', 'type_Ki') for ftype in BIOACTIVITY_FTYPES},
+    'proteins': ('target_id', 'Organism', 'Classification'),
+}
+
+
+def load_slice_table(path: Path | None = None) -> dict:
+    """Load slice_bytes.json."""
+    with open(path or SLICE_TABLE_FILE, encoding='utf-8') as fh:
+        return json.load(fh)
+
+
+def write_slice_table(table: dict, path: Path | None = None) -> None:
+    """Write *table* as slice_bytes.json, one file per line."""
+    lines = ['{']
+    for key, value in table.items():
+        if key == 'files':
+            continue
+        if isinstance(value, list):
+            lines += [f'  {json.dumps(key)}: [', *(f'    {json.dumps(item)},' for item in value)]
+            lines[-1] = lines[-1].rstrip(',')
+            lines.append('  ],')
+        else:
+            lines.append(f'  {json.dumps(key)}: {json.dumps(value)},')
+    lines.append('  "files": {')
+    lines += [f'    {json.dumps(sha)}: {json.dumps(entry)},' for sha, entry in table['files'].items()]
+    lines[-1] = lines[-1].rstrip(',')
+    lines += ['  }', '}', '']
+    (path or SLICE_TABLE_FILE).write_text('\n'.join(lines), encoding='utf-8', newline='\n')
+
+
+#: Compressed bytes taken from each sliced file, by sha256.
+SLICE_BYTES: dict[str, int] = {sha: entry['bytes'] for sha, entry in load_slice_table()['files'].items()}
+
+
+def unsorted_files(table: dict | None = None) -> dict[str, str]:
+    """Files known not to be sorted by their key: sha256 -> why."""
+    table = load_slice_table() if table is None else table
+    return {sha: entry['unsorted'] for sha, entry in table['files'].items() if 'unsorted' in entry}
 
 
 def slice_cache() -> Path:
@@ -97,12 +147,24 @@ def unique_files(links: dict) -> dict[str, tuple[str, dict, list[str]]]:
     return files
 
 
+def revisions_missing_sizes(links: dict | None = None, sizes: dict[str, int] | None = None) -> list[str]:
+    """Revisions with a sliced file that has no size in *sizes* (default SLICE_BYTES)."""
+    links = load_links() if links is None else links
+    sizes = SLICE_BYTES if sizes is None else sizes
+    missing = {version for version, ftype, entry in _entries(links)
+               if ftype not in WHOLE_FTYPES and entry['sha256'] not in sizes}
+    return [version for version in revisions(links) if version in missing]
+
+
 def _is_sd(name: str) -> bool:
     return name.lower().endswith('.sd.xz')
 
 
 def fetch(session: requests.Session, url: str, nbytes: int | None = None, attempts: int = 4) -> bytes:
-    """Return the first *nbytes* of *url*, or all of it."""
+    """Return the first *nbytes* of *url*, or all of it; *url* may be a local path."""
+    if not url.startswith(('http://', 'https://')):
+        with open(url, 'rb') as fh:
+            return fh.read(nbytes or -1)
     for attempt in range(attempts):
         try:
             headers = {'Range': f'bytes=0-{nbytes - 1}'} if nbytes else {}
@@ -178,7 +240,8 @@ def build_slice_cache(cache_dir: Path | None = None, sizes: dict[str, int] | Non
     missing = [sha for sha, (ftype, _, _) in files.items() if ftype not in WHOLE_FTYPES and sha not in sizes]
     if missing:
         raise KeyError(f'No slice size for {len(missing)} file(s) of links.json, e.g. '
-                       f'{files[missing[0]][1]["name"]}: run `python -m tests.papyrus_slices measure`.')
+                       f'{files[missing[0]][1]["name"]}: run '
+                       '`python -m tests.papyrus_slices measure --missing-only --write`.')
     for number, (sha, (ftype, entry, _)) in enumerate(files.items(), 1):
         whole = ftype in WHOLE_FTYPES or sizes[sha] >= entry['size']
         wanted = entry['size'] if whole else sizes[sha]
@@ -351,13 +414,8 @@ def install_slices(root: Path | None = None, cache_dir: Path | None = None,
     return root
 
 
-#: Bytes measured from per file type
-_MEASURE_CAPS = {**{ftype: MAX_BYTES for ftype in BIOACTIVITY_FTYPES}, '3D_papyrus': 60 * 2 ** 20,
-                 'proteins_unirep': 12 * 2 ** 20, 'proteins_prodec': 12 * 2 ** 20}
-_MEASURE_DEFAULT_CAP = 3 * 2 ** 20
-
-
-def _installed_parquet(root: Path, version: str, name: str):
+def installed_parquet(root: Path, version: str, name: str):
+    """Lazily scan the installed Parquet file of *name*."""
     import polars as pl
     found = list((root / 'papyrus' / version).rglob(name.replace('.xz', '.parquet')))
     if len(found) != 1:
@@ -365,8 +423,126 @@ def _installed_parquet(root: Path, version: str, name: str):
     return pl.scan_parquet(found[0])
 
 
-def _rows_needed(root: Path, links: dict) -> tuple[dict[str, int], list[str]]:
-    """Records each sliced file needs (by sha256), and the unmet needs."""
+def order_break(keys) -> str | None:
+    """Where the polars Series *keys* first goes down, as text; None if sorted."""
+    if keys.is_sorted():
+        return None
+    row = int((keys.shift(-1) < keys).fill_null(False).arg_true()[0])
+    return f'row {row}: {keys[row]} > {keys[row + 1]}'
+
+
+def _name_patterns() -> dict[str, str]:
+    """File-name pattern of each file type."""
+    from src.papyrus_scripts import reader
+    patterns = {
+        'readme': r'README\.txt',
+        # Older releases ship these instead of the zip
+        'requirements': r'\d+\.\d+_additional_files\.zip|LICENSE\.txt|data_types\.json|data_size\.json',
+        'proteins': r'\d+\.\d+_combined_set_protein_targets\.tsv.*',
+    }
+    for tag, stereo, ftype in ((r'\+\+', 'without', 'papyrus++'), ('', 'without', '2D_papyrus'),
+                               ('', 'with', '3D_papyrus')):
+        patterns[ftype] = rf'\d+\.\d+{tag}_combined_set_{stereo}_stereochemistry\.tsv.*'
+    for dim, stereo in (('2', 'without'), ('3', 'with')):
+        patterns[f'{dim}D_structures'] = rf'\d+\.\d+_combined_{dim}D_set_{stereo}_stereochemistry\.sd.*'
+    for key, (_, _, dims) in reader._MOL_DESC_REGISTRY.items():
+        for is3d in dims:
+            patterns[f'{3 if is3d else 2}D_{key}'] = reader._resolve_mol_desc_pattern(key, is3d)[0]
+    for pattern, _, ftype in reader._PROT_DESC_REGISTRY.values():
+        patterns[ftype] = pattern
+    return patterns
+
+
+def infer_ftype(name: str) -> str | None:
+    """The links.json file type of a file named *name*, or None if unknown."""
+    found = [ftype for ftype, pattern in _name_patterns().items() if re.fullmatch(pattern, name)]
+    if len(found) > 1:
+        raise ValueError(f'{name} matches the file names of {", ".join(found)}')
+    return found[0] if found else None
+
+
+#: File types the measurement reads in every revision.
+_MEASURED_FTYPES = ('proteins', 'papyrus++', '2D_papyrus', '3D_papyrus', '2D_structures', '2D_mold2', '2D_cddd',
+                    '2D_mordred', '2D_fingerprint', 'proteins_unirep')
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        while chunk := fh.read(2 ** 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def local_release(folder: Path, version: str) -> tuple[dict, str]:
+    """links.json of an unpublished release in *folder*, and its old-style version."""
+    folder = Path(folder)
+    if not re.fullmatch(r'\d{4}\.\d{2}\.\d+', version):
+        raise ValueError(f'--version must look like 2025.06.1, not {version!r}')
+    if not folder.is_dir():
+        raise ValueError(f'{folder} is not a folder')
+    files: dict[str, list[dict]] = {}
+    unknown = []
+    for path in sorted(folder.iterdir()):
+        if not path.is_file() or path.name.startswith('.'):
+            continue
+        ftype = infer_ftype(path.name)
+        if ftype is None:
+            unknown.append(path.name)
+            continue
+        files.setdefault(ftype, []).append({'name': path.name, 'url': str(path.resolve()),
+                                            'size': path.stat().st_size, 'sha256': _file_sha256(path)})
+    if unknown:
+        raise ValueError(f'Not a Papyrus file name: {", ".join(unknown)} (in {folder}); '
+                         'move them out or extend _name_patterns.')
+    twice = [ftype for ftype, entries in files.items() if len(entries) > 1 and ftype != 'requirements']
+    if twice:
+        raise ValueError(f'More than one file of type {", ".join(twice)} in {folder}')
+    absent = [ftype for ftype in ('requirements', *_MEASURED_FTYPES) if ftype not in files]
+    if absent:
+        raise ValueError(f'No file of type {", ".join(absent)} in {folder}')
+    prefixes = {match.group(1) for entries in files.values() for entry in entries
+                if (match := re.match(r'(\d+\.\d+)(?:\+\+)?_', entry['name']))}
+    if len(prefixes) != 1:
+        raise ValueError(f'The file names of {folder} should share one version prefix, not {sorted(prefixes)}')
+    links = {version: {ftype: entries[0] if len(entries) == 1 else entries for ftype, entries in files.items()}}
+    return links, prefixes.pop()
+
+
+@contextlib.contextmanager
+def registered_version(version: str, old_fmt: str):
+    """Make an unpublished *version* known to PapyrusVersion."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            PapyrusVersion(version=version)
+        known = True
+    except ValueError:
+        known = False
+    if known:
+        yield
+        return
+    import pandas as pd
+    aliases = PapyrusVersion.aliases
+    alias, revision = version.rsplit('.', 1)
+    row = aliases.iloc[[-1]].assign(version=old_fmt, alias=alias, revision=revision)
+    with patch.object(PapyrusVersion, 'aliases', pd.concat([aliases, row], ignore_index=True)):
+        yield
+
+
+#: Bytes measured from per file type
+_MEASURE_CAPS = {**{ftype: MAX_BYTES for ftype in BIOACTIVITY_FTYPES}, '3D_papyrus': 60 * 2 ** 20,
+                 'proteins_unirep': 12 * 2 ** 20, 'proteins_prodec': 12 * 2 ** 20}
+_MEASURE_DEFAULT_CAP = 3 * 2 ** 20
+
+
+def measure_cap(ftype: str) -> int:
+    """Largest slice of a file of *ftype*."""
+    return _MEASURE_CAPS.get(ftype, _MEASURE_DEFAULT_CAP)
+
+
+def _rows_needed(root: Path, links: dict) -> tuple[dict[str, int], list[str], list[str]]:
+    """Records each sliced file needs (by sha256), the unmet needs, and the problems."""
     import polars as pl
 
     from src.papyrus_scripts import reader
@@ -374,6 +550,8 @@ def _rows_needed(root: Path, links: dict) -> tuple[dict[str, int], list[str]]:
 
     needs: dict[str, int] = {}
     shortfalls: list[str] = []
+    problems: list[str] = []
+    unsorted = unsorted_files()
 
     def need(sha: str, rows: int) -> None:
         needs[sha] = max(needs.get(sha, 0), rows)
@@ -388,63 +566,106 @@ def _rows_needed(root: Path, links: dict) -> tuple[dict[str, int], list[str]]:
             shortfalls.append(f'{what}: {len(absent)} of {len(keys)} ids not in the measured prefix')
         return int(rows['_row'].max()) + 1 if rows.height else 0
 
+    def check_files(version: str, entry: dict) -> set[str]:
+        """Report missing columns and broken orders; return the file types not to use."""
+        broken = set()
+        for ftype in sorted(set(REQUIRED_COLUMNS) | set(SORTED_KEYS)):
+            if ftype not in entry:
+                continue
+            name, sha = entry[ftype]['name'], entry[ftype]['sha256']
+            frame = installed_parquet(root, version, name)
+            wanted = (*REQUIRED_COLUMNS.get(ftype, ()), *([SORTED_KEYS[ftype]] if ftype in SORTED_KEYS else []))
+            lacking = [column for column in wanted if column not in frame.collect_schema().names()]
+            if lacking:
+                problems.append(f'{version} {ftype} ({name}): no {", ".join(lacking)} column')
+                broken.add(ftype)
+            elif ftype in SORTED_KEYS and sha not in unsorted:
+                where = order_break(frame.select(SORTED_KEYS[ftype]).collect().to_series())
+                if where:
+                    problems.append(
+                        f'{version} {ftype} ({name}, {sha[:8]}): not sorted by {SORTED_KEYS[ftype]} ({where}), '
+                        'so its slice may not join the others. If that is expected, give its entry in '
+                        'tests/data/slice_bytes.json an "unsorted" reason.')
+        return broken
+
     for version in revisions(links):
         files = links[version]
         entry = {ftype: download._iter_entries(data)[0] for ftype, data in files.items()
                  if not ftype.startswith('__')}
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')
-            proteins = reader.read_protein_set(version=version, source_path=root)
-            for stereo, plusplus, ftype in ((False, True, 'papyrus++'), (False, False, '2D_papyrus'),
-                                            (True, False, '3D_papyrus')):
-                data = reader.read_papyrus(is3d=stereo, version=version, plusplus=plusplus,
-                                           source_path=root).with_row_index('_row')
-                rows = SAMPLE_SIZE
-                for scenario in SCENARIOS.values():
-                    if not scenario.applies(stereo, plusplus):
+        absent = [ftype for ftype in _MEASURED_FTYPES if ftype not in entry]
+        if absent:
+            problems.append(f'{version}: no {", ".join(absent)} file in its links')
+            continue
+        try:
+            broken = check_files(version, entry)
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                proteins = None if 'proteins' in broken else reader.read_protein_set(version=version,
+                                                                                    source_path=root)
+                for stereo, plusplus, ftype in ((False, True, 'papyrus++'), (False, False, '2D_papyrus'),
+                                                (True, False, '3D_papyrus')):
+                    if proteins is None or ftype in broken:
                         continue
-                    found = scenario.chain(data, proteins)
-                    if isinstance(found, pl.LazyFrame):
-                        found = found.collect()
-                    positions = found['_row'].sort().to_list()
-                    wanted = scenario.min_rows(stereo, plusplus)
-                    if len(positions) < wanted:
-                        shortfalls.append(f'{version} {ftype} {scenario.name}: {len(positions)} of {wanted} rows')
-                    elif positions:
-                        rows = max(rows, positions[wanted - 1] + 1)
-                    for kind in scenario.must_include:
-                        first = found.filter(kind)['_row'].min()
-                        if first is None:
-                            shortfalls.append(f'{version} {ftype} {scenario.name}: no row where {kind}')
+                    data = reader.read_papyrus(is3d=stereo, version=version, plusplus=plusplus,
+                                               source_path=root).with_row_index('_row')
+                    rows = SAMPLE_SIZE
+                    for scenario in SCENARIOS.values():
+                        if not scenario.applies(stereo, plusplus):
+                            continue
+                        found = scenario.chain(data, proteins)
+                        if isinstance(found, pl.LazyFrame):
+                            found = found.collect()
+                        positions = found['_row'].sort().to_list()
+                        wanted = scenario.min_rows(stereo, plusplus)
+                        if not positions:
+                            problems.append(f'{version} {ftype} {scenario.name}: no row at all in the measured '
+                                            'prefix; a value it filters on may have changed')
+                        elif len(positions) < wanted:
+                            shortfalls.append(f'{version} {ftype} {scenario.name}: {len(positions)} of {wanted} rows')
                         else:
-                            rows = max(rows, first + 1)
-                need(entry[ftype]['sha256'], max(rows, MIN_ROWS))
-        sample = (_installed_parquet(root, version, entry['papyrus++']['name'])
-                  .select('connectivity').head(SAMPLE_SIZE).collect()['connectivity'].unique().to_list())
-        for ftype in ('2D_mold2', '2D_cddd', '2D_mordred', '2D_fingerprint', '2D_structures'):
-            frame = _installed_parquet(root, version, entry[ftype]['name'])
-            need(entry[ftype]['sha256'], max(SAMPLE_SIZE, last_position(
-                frame, 'connectivity' if ftype == '2D_structures' else None, sample, f'{version} {ftype}')))
-        for ftype in ('3D_mordred', '3D_fingerprint', '3D_structures', 'proteins_prodec'):
-            if ftype in entry:
-                need(entry[ftype]['sha256'], SAMPLE_SIZE)
-        targets = proteins['target_id'].head(PROTEIN_SAMPLE_SIZE).to_list()
-        frame = _installed_parquet(root, version, entry['proteins_unirep']['name'])
-        # Not every target has UniRep descriptors
-        need(entry['proteins_unirep']['sha256'], max(SAMPLE_SIZE, last_position(
-            frame, None, targets, f'{version} proteins_unirep')))
-    return needs, shortfalls
+                            rows = max(rows, positions[wanted - 1] + 1)
+                        for kind in scenario.must_include:
+                            first = found.filter(kind)['_row'].min()
+                            if first is None:
+                                shortfalls.append(f'{version} {ftype} {scenario.name}: no row where {kind}')
+                            else:
+                                rows = max(rows, first + 1)
+                    need(entry[ftype]['sha256'], max(rows, MIN_ROWS))
+            if 'papyrus++' not in broken:
+                sample = (installed_parquet(root, version, entry['papyrus++']['name'])
+                          .select('connectivity').head(SAMPLE_SIZE).collect()['connectivity'].unique().to_list())
+                for ftype in ('2D_mold2', '2D_cddd', '2D_mordred', '2D_fingerprint', '2D_structures'):
+                    if ftype in broken:
+                        continue
+                    frame = installed_parquet(root, version, entry[ftype]['name'])
+                    need(entry[ftype]['sha256'], max(SAMPLE_SIZE, last_position(
+                        frame, SORTED_KEYS[ftype], sample, f'{version} {ftype}')))
+            for ftype in ('3D_mordred', '3D_fingerprint', '3D_structures', 'proteins_prodec'):
+                if ftype in entry:
+                    need(entry[ftype]['sha256'], SAMPLE_SIZE)
+            if proteins is not None:
+                targets = proteins['target_id'].head(PROTEIN_SAMPLE_SIZE).to_list()
+                frame = installed_parquet(root, version, entry['proteins_unirep']['name'])
+                # Not every target has UniRep descriptors
+                need(entry['proteins_unirep']['sha256'], max(SAMPLE_SIZE, last_position(
+                    frame, None, targets, f'{version} proteins_unirep')))
+        except Exception as exc:  # reported with the other problems
+            problems.append(f'{version}: measuring failed with {type(exc).__name__}: {exc}')
+    return needs, shortfalls, problems
 
 
-def measure(work: Path) -> tuple[dict[str, int], list[str]]:
-    """Measure the bytes of each file the tests need, with the unmet needs."""
-    links = load_links()
+def measure(work: Path, links: dict | None = None,
+            versions: list[str] | None = None) -> tuple[dict[str, int], list[str], list[str]]:
+    """Measure the bytes of each file the tests need, with the unmet needs and problems."""
+    links = load_links() if links is None else links
+    if versions is not None:
+        links = {version: links[version] for version in versions}
     files = unique_files(links)
-    caps = {sha: min(_MEASURE_CAPS.get(ftype, _MEASURE_DEFAULT_CAP), entry['size'])
+    caps = {sha: min(measure_cap(ftype), entry['size'])
             for sha, (ftype, entry, _) in files.items() if ftype not in WHOLE_FTYPES}
     cache_dir = build_slice_cache(work / 'cache', caps, links, keep_raw=True)
     root = install_slices(work / 'root', cache_dir, sizes=caps, links=links)
-    needs, shortfalls = _rows_needed(root, links)
+    needs, shortfalls, problems = _rows_needed(root, links)
     table: dict[str, int] = {}
     for sha, rows in needs.items():
         ftype, entry, _ = files[sha]
@@ -454,29 +675,99 @@ def measure(work: Path) -> tuple[dict[str, int], list[str]]:
                               f'{meta["records"]} in {meta["source_bytes"]} bytes')
             continue
         text, steps, _ = decompress_steps((cache_dir / 'raw' / sha).read_bytes())
-        end = record_ends(text, _is_sd(entry['name']))[rows - 1]
+        ends = record_ends(text, _is_sd(entry['name']))
+        end = ends[rows - 1] if rows <= len(ends) else len(text)  # no final newline
         table[sha] = next(fed for fed, out in steps if out >= end)
-    return dict(sorted(table.items(), key=lambda item: files[item[0]][2][0])), shortfalls
+    return dict(sorted(table.items(), key=lambda item: files[item[0]][2][0])), shortfalls, problems
+
+
+def merge_measured(table: dict, measured: dict[str, int], links: dict, partial: bool,
+                   unpublished: bool = False) -> dict:
+    """Merge *measured* sizes into *table*; with *partial*, larger sizes are kept."""
+    files = unique_files(links)
+    entries = table.setdefault('files', {})
+    today = datetime.date.today().isoformat()
+    for sha, nbytes in measured.items():
+        ftype, entry, versions = files[sha]
+        old = entries.get(sha, {})
+        if partial:
+            nbytes = max(nbytes, old.get('bytes', 0))
+            versions = old.get('versions', []) + [v for v in versions if v not in old.get('versions', [])]
+        new = {'bytes': nbytes, 'ftype': ftype, 'name': entry['name'], 'versions': versions, 'measured': today}
+        new.update({key: value for key, value in old.items() if key not in new and key != 'unpublished'})
+        if unpublished:
+            new['unpublished'] = True
+        entries[sha] = new
+    return table
 
 
 def _print_table(table: dict[str, int], links: dict) -> None:
     files = unique_files(links)
-    print('SLICE_BYTES: dict[str, int] = {')
     for sha, nbytes in table.items():
-        ftype, entry, versions = files[sha]
-        print(f"    '{sha}': {nbytes:_},  # {ftype} of {', '.join(versions)}")
-    print('}')
+        ftype, _, versions = files[sha]
+        print(f'{sha}  {nbytes:>12_}  {ftype} of {", ".join(versions)}')
     print(f'# {len(table)} files, {sum(table.values()) / 2 ** 20:.1f} MB in all')
 
 
-if __name__ == '__main__':
-    if sys.argv[1:2] == ['download']:
+def main(argv: list[str] | None = None) -> int:
+    """Install the slices (no command), only download them, or measure their sizes."""
+    parser = argparse.ArgumentParser(prog='python -m tests.papyrus_slices', description=__doc__.split('\n')[0])
+    commands = parser.add_subparsers(dest='command')
+    commands.add_parser('download', help='only download the slices into PAPYRUS_SLICE_CACHE')
+    measuring = commands.add_parser('measure', help='work out how many bytes of each file the tests need')
+    measuring.add_argument('workdir', nargs='?', type=Path,
+                           help='where to download and install the measured prefixes (default: a temporary '
+                                'folder, removed afterwards)')
+    measuring.add_argument('--write', action='store_true', help=f'merge the sizes into {SLICE_TABLE_FILE.name}')
+    measuring.add_argument('--missing-only', action='store_true',
+                           help=f'only the revisions with files {SLICE_TABLE_FILE.name} has no size for')
+    measuring.add_argument('--local', type=Path, metavar='FOLDER',
+                           help='measure the release whose files are in FOLDER instead of links.json')
+    measuring.add_argument('--version', help='with --local: the version the release will be, e.g. 2025.06.1')
+    args = parser.parse_args(argv)
+
+    if args.command == 'download':
         print(f'Slices in {build_slice_cache()}')
-    elif sys.argv[1:2] == ['measure']:
-        work = Path(sys.argv[2]) if len(sys.argv) > 2 else Path.home() / '.cache' / 'papyrus-test-slices' / 'measure'
-        found, problems = measure(work)
-        _print_table(found, load_links())
-        for problem in problems:
-            print('SHORT:', problem)
-    else:
+        return 0
+    if args.command != 'measure':
         print(f'Installed in {install_slices()}')
+        return 0
+
+    if args.local and args.missing_only:
+        parser.error('--local measures one release: --missing-only does not apply')
+    if bool(args.local) != bool(args.version):
+        parser.error('--local and --version go together')
+    links, versions, context = load_links(), None, contextlib.nullcontext()
+    if args.local:
+        try:
+            links, old_fmt = local_release(args.local, args.version)
+        except ValueError as exc:
+            parser.error(str(exc))
+        context = registered_version(args.version, old_fmt)
+    elif args.missing_only:
+        versions = revisions_missing_sizes(links)
+        if not versions:
+            print(f'Every sliced file of links.json has a size in {SLICE_TABLE_FILE.name}: nothing to measure.')
+            return 0
+        print(f'Measuring {", ".join(versions)}', flush=True)
+    with context:
+        found, shortfalls, problems = measure(args.workdir, links, versions)
+        measured_links = links if versions is None else {version: links[version] for version in versions}
+        _print_table(found, measured_links)
+        for shortfall in shortfalls:
+            print('SHORT:', shortfall)
+        for problem in problems:
+            print('PROBLEM:', problem)
+        if args.write:
+            table = merge_measured(load_slice_table(), found, measured_links,
+                                   partial=bool(args.local or args.missing_only), unpublished=bool(args.local))
+            write_slice_table(table)
+            print(f'Wrote {len(found)} size(s) to {SLICE_TABLE_FILE}'
+                  + (': review them, they were measured despite the problems above' if problems else ''))
+    if problems:
+        print(f'{len(problems)} problem(s): the sizes of those files cannot be trusted until they are fixed.')
+    return 1 if problems else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

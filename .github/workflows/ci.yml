@@ -40,7 +40,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .papyrus-slices
-          key: papyrus-slices-${{ hashFiles('tests/papyrus_slices.py', 'src/papyrus_scripts/utils/links.json') }}
+          key: papyrus-slices-${{ hashFiles('tests/papyrus_slices.py', 'tests/data/slice_bytes.json', 'src/papyrus_scripts/utils/links.json') }}
           enableCrossOsArchive: true
           lookup-only: true
       - if: steps.cache.outputs.cache-hit != 'true'
@@ -73,7 +73,7 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: .papyrus-slices
-          key: papyrus-slices-${{ hashFiles('tests/papyrus_slices.py', 'src/papyrus_scripts/utils/links.json') }}
+          key: papyrus-slices-${{ hashFiles('tests/papyrus_slices.py', 'tests/data/slice_bytes.json', 'src/papyrus_scripts/utils/links.json') }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       # Install every revision from the slices
