@@ -11,12 +11,13 @@ from itertools import product
 
 import numpy as np
 import polars as pl
+import pystow
 from parameterized import parameterized, parameterized_class
 from polars.testing import assert_frame_equal
 
 from src.papyrus_scripts import PapyrusDataset, preprocess, reader
 from tests.papyrus_scenarios import SCENARIOS, YEAST, YEAST_PGK
-from tests.papyrus_slices import install_slices, revisions, slice_root
+from tests.papyrus_slices import install_slices, remove_new_files_at_exit, revisions, slice_root
 
 #: Run on the complete releases
 FULL_DATA = os.environ.get('PAPYRUS_FULL_DATA') == '1'
@@ -26,6 +27,12 @@ CHUNKSIZE = int(1e6) if FULL_DATA else 10_000
 SOURCE_PATH = None if FULL_DATA else slice_root()
 #: Activity-type flags of a bioactivity row
 _TYPE_COLUMNS = ('type_IC50', 'type_EC50', 'type_KD', 'type_Ki', 'type_other')
+
+
+def setUpModule():
+    if FULL_DATA:
+        # Remove files the tests add
+        remove_new_files_at_exit(pystow.module('papyrus').base)
 
 
 def parametrized_test_name_func(testcase_func, _, param):

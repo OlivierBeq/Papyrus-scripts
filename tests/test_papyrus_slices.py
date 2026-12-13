@@ -2,7 +2,6 @@
 
 """Tests of the Papyrus test slices."""
 
-import json
 import lzma
 import random
 import zipfile
@@ -204,16 +203,14 @@ def test_decompress_steps_stops_at_the_end():
     assert not complete and data.startswith(text) and steps == [(ps.STEP, len(text))]
 
 
-def _installed_versions() -> list[str]:
-    marker = ps.slice_root() / 'papyrus' / 'slices.json'
-    if not marker.is_file():
-        return []
-    return json.loads(marker.read_text())['versions']
+@pytest.fixture(scope='module')
+def installed():
+    """The installed slices."""
+    return ps.install_slices()
 
 
-@pytest.mark.parametrize('version', _installed_versions() or [pytest.param(None, marks=pytest.mark.skip(
-    reason='no slices installed (python -m tests.papyrus_slices)'))])
-def test_installed_slices_are_sorted_by_molecule(version):
+@pytest.mark.parametrize('version', ps.revisions())
+def test_installed_slices_are_sorted_by_molecule(version, installed):
     unsorted = ps.unsorted_files(TABLE)
     wrong = []
     for ftype, column in ps.SORTED_KEYS.items():
@@ -222,10 +219,27 @@ def test_installed_slices_are_sorted_by_molecule(version):
         entry = ps.download._iter_entries(LINKS[version][ftype])[0]
         if entry['sha256'] in unsorted:
             continue
-        frame = ps.installed_parquet(ps.slice_root(), version, entry['name'])
+        frame = ps.installed_parquet(installed, version, entry['name'])
         where = ps.order_break(frame.select(column).collect().to_series())
         if where:
             wrong.append(f'{entry["name"]} by {column}: {where}')
     assert not wrong, (f'Slices of {version} out of molecule order, so they may not join:\n  ' + '\n  '.join(wrong)
                        + '\nIf a file is known to be unsorted, give its entry in tests/data/slice_bytes.json '
                        'an "unsorted" reason.')
+
+
+def test_cleanup_removes_only_what_was_added(tmp_path, monkeypatch):
+    registered = []
+    monkeypatch.setattr(ps.atexit, 'register', registered.append)
+    monkeypatch.setattr(ps, '_watched', set())
+    (tmp_path / 'kept.xz').write_text('original')
+    (tmp_path / 'old').mkdir()
+    ps.remove_new_files_at_exit(tmp_path)
+    ps.remove_new_files_at_exit(tmp_path)  # watched once per run
+    (tmp_path / 'kept.parquet').write_text('converted')
+    (tmp_path / 'old' / 'new.parquet').write_text('converted')
+    (tmp_path / 'new' / 'deeper').mkdir(parents=True)
+    (tmp_path / 'new' / 'deeper' / 'file').write_text('x')
+    assert len(registered) == 1
+    registered[0]()
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob('*')) == ['kept.xz', 'old']

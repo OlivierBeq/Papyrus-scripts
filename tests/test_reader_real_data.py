@@ -38,6 +38,13 @@ def _first_numeric_column(df: pl.DataFrame, id_col: str) -> str | None:
     return None
 
 
+def setUpModule():
+    if REAL_VERSION:
+        # Remove files the tests add
+        folder = IO.papyrus_version_module(IO.PapyrusVersion(version=REAL_VERSION), root_folder=ROOT).base
+        papyrus_slices.remove_new_files_at_exit(folder)
+
+
 def _per_version(cls):
     """One class per version, named after it."""
     return parameterized_class(

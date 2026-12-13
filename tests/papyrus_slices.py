@@ -12,6 +12,7 @@ PAPYRUS_SLICE_CACHE and PAPYRUS_SLICE_ROOT set where slices are kept and install
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import copy
 import datetime
@@ -23,6 +24,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 import warnings
 import zipfile
@@ -101,16 +103,56 @@ def unsorted_files(table: dict | None = None) -> dict[str, str]:
     return {sha: entry['unsorted'] for sha, entry in table['files'].items() if 'unsorted' in entry}
 
 
+#: Default home of the downloaded slices
+CLI_HOME = Path.home() / '.cache' / 'papyrus-test-slices'
+_run_dir: Path | None = None
+
+
+def _temporary_dir() -> Path:
+    """Folder for this run's installed slices, deleted when the run ends."""
+    global _run_dir
+    if _run_dir is None:
+        _run_dir = Path(tempfile.mkdtemp(prefix='papyrus-test-slices-'))
+        atexit.register(shutil.rmtree, _run_dir, ignore_errors=True)
+    return _run_dir
+
+
 def slice_cache() -> Path:
     """Folder of the downloaded slices, kept between runs."""
-    default = Path.home() / '.cache' / 'papyrus-test-slices' / 'cache'
-    return Path(os.environ.get('PAPYRUS_SLICE_CACHE') or default)
+    return Path(os.environ.get('PAPYRUS_SLICE_CACHE') or CLI_HOME / 'cache')
 
 
 def slice_root() -> Path:
     """Papyrus data root the slices are installed into."""
-    default = Path.home() / '.cache' / 'papyrus-test-slices' / 'root'
-    return Path(os.environ.get('PAPYRUS_SLICE_ROOT') or default)
+    return Path(os.environ.get('PAPYRUS_SLICE_ROOT') or _temporary_dir() / 'root')
+
+
+_watched: set[Path] = set()
+
+
+def remove_new_files_at_exit(folder: Path) -> None:
+    """Delete at exit whatever is added to *folder* from now on."""
+    folder = Path(folder).resolve()
+    if folder in _watched:
+        return
+    _watched.add(folder)
+    before = set(folder.rglob('*')) if folder.is_dir() else set()
+
+    def cleanup() -> None:
+        if not folder.is_dir():
+            return
+        # Files before their folders
+        for path in sorted(set(folder.rglob('*')) - before, reverse=True):
+            try:
+                if path.is_dir():
+                    if not any(path.iterdir()):
+                        path.rmdir()
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError:  # still open
+                pass
+
+    atexit.register(cleanup)
 
 
 def load_links() -> dict:
@@ -726,6 +768,7 @@ def main(argv: list[str] | None = None) -> int:
     measuring.add_argument('--version', help='with --local: the version the release will be, e.g. 2025.06.1')
     args = parser.parse_args(argv)
 
+    os.environ.setdefault('PAPYRUS_SLICE_ROOT', str(CLI_HOME / 'root'))
     if args.command == 'download':
         print(f'Slices in {build_slice_cache()}')
         return 0
@@ -750,8 +793,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f'Every sliced file of links.json has a size in {SLICE_TABLE_FILE.name}: nothing to measure.')
             return 0
         print(f'Measuring {", ".join(versions)}', flush=True)
+    workdir = args.workdir or Path(tempfile.mkdtemp(prefix='papyrus-measure-'))
     with context:
-        found, shortfalls, problems = measure(args.workdir, links, versions)
+        try:
+            found, shortfalls, problems = measure(workdir, links, versions)
+        finally:
+            if args.workdir is None:
+                shutil.rmtree(workdir, ignore_errors=True)
         measured_links = links if versions is None else {version: links[version] for version in versions}
         _print_table(found, measured_links)
         for shortfall in shortfalls:
