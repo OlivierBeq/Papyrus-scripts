@@ -2,20 +2,10 @@
 
 """End-to-end integration tests for the object-oriented (PapyrusDataset) API.
 
-Unlike the other files under tests/, these are NOT unit tests: they download
-real Papyrus bioactivity datasets (one per version exercised below) and run
-full filter -> aggregate pipelines against them, comparing the functional
-reader/preprocess API against the equivalent PapyrusDataset chain. They
-require network access and disk space, and are slow. Fast, offline unit
-tests for the underlying reader/preprocess logic live in test_preprocess.py,
-test_io.py, test_fingerprint.py and test_mol_reader.py instead.
-
-reader.read_papyrus/read_protein_set, preprocess.consume_chunks, and
-PapyrusDataset.aggregate()/to_dataframe() are all polars-based end to end on
-this branch, so every comparison/assertion below uses polars idioms rather
-than pandas ones.
+Runs on slices of real Papyrus data, or on the downloaded releases with PAPYRUS_FULL_DATA=1.
 """
 
+import os
 import unittest
 from itertools import product
 
@@ -25,11 +15,15 @@ from parameterized import parameterized, parameterized_class
 from polars.testing import assert_frame_equal
 
 from src.papyrus_scripts import PapyrusDataset, preprocess, reader
+from tests.papyrus_scenarios import SCENARIOS
+from tests.papyrus_slices import install_slices, revisions, slice_root
 
+#: Run on the complete releases
+FULL_DATA = os.environ.get('PAPYRUS_FULL_DATA') == '1'
 # Size of chunks of raw file to read
-CHUNKSIZE = int(1e6)
+CHUNKSIZE = int(1e6) if FULL_DATA else 10_000
 # Path root directory of raw files (None = pystow's default)
-SOURCE_PATH = None
+SOURCE_PATH = None if FULL_DATA else slice_root()
 
 
 def parametrized_test_name_func(testcase_func, _, param):
@@ -50,21 +44,24 @@ def parametrized_testclass_name_func(cls, _, params_dict):
     ('stereo', 'version', 'plusplus'),
     list(product(
         [True, False],
-        ['2022.04.2', '2022.08.3', '2022.11.4', '2024.09.2'],
+        revisions(),
         [True, False],
     )), class_name_func=parametrized_testclass_name_func)
 class TestPapyrusDataset(unittest.TestCase):
-    """Each parametrization downloads (or reuses a cached download of) one
-    Papyrus version/stereochemistry combination. Papyrus++ (plusplus=True)
-    has no chiral (stereo=True) data, so that combination is expected to
-    raise ValueError and is skipped after asserting so (see setUp).
-    """
+    """One Papyrus version/stereochemistry combination per parametrization."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not FULL_DATA:
+            install_slices(SOURCE_PATH)
 
     def setUp(self):
         if self.plusplus and self.stereo:
             with self.assertRaises(ValueError):
                 self._read_papyrus()
             self.skipTest('Papyrus++ has no stereochemistry (chiral) data')
+        if not FULL_DATA:
+            return
         try:
             self._read_papyrus()
         except FileNotFoundError as exc:
@@ -92,17 +89,20 @@ class TestPapyrusDataset(unittest.TestCase):
         self.assertFalse(df2.is_empty())
         assert_frame_equal(df1, df2, check_exact=True)
 
+    def assertEnoughRows(self, df: pl.DataFrame, scenario: str):
+        """Fail unless *df* has the minimum rows of *scenario*."""
+        minimum = SCENARIOS[scenario].min_rows(self.stereo, self.plusplus)
+        self.assertGreaterEqual(df.height, minimum, f'{scenario} needs at least {minimum} rows')
+
+    def _functional(self, scenario: str, with_proteins: bool = True) -> pl.DataFrame:
+        """The functional API's result for *scenario*, aggregated."""
+        proteins = self._read_protein_set() if with_proteins else None
+        filtered = SCENARIOS[scenario].chain(self._read_papyrus(), proteins)
+        return preprocess.consume_chunks(filtered, progress=(not self.plusplus))
+
     def test_medium_quality_kinase(self):
         # 1) Obtain data through the functional API
-        fn_data = self._read_papyrus()
-        fn_protein_data = self._read_protein_set()
-        # Keep up to medium quality data (Papyrus++ only contains high quality)
-        fn_filter1 = preprocess.keep_quality(fn_data, 'medium')
-        # Keep kinases
-        fn_filter2 = preprocess.keep_protein_class(fn_filter1, fn_protein_data,
-                                                   classes={'l2': 'Kinase'})
-        # Aggregate the data
-        fn_data_agg = preprocess.consume_chunks(fn_filter2, progress=(not self.plusplus))
+        fn_data_agg = self._functional('medium_quality_kinase')
         # 2) Obtain data through the object-oriented API
         oop_data_agg = (self._new_dataset()
                         .keep_quality('medium')
@@ -110,7 +110,7 @@ class TestPapyrusDataset(unittest.TestCase):
                         .aggregate(progress=(not self.plusplus)))
         # 3) Ensure datasets are equal
         self.assertDataFrameEqual(fn_data_agg, oop_data_agg)
-        del fn_protein_data
+        self.assertEnoughRows(oop_data_agg, 'medium_quality_kinase')
         # 4) Test values
         for quality in oop_data_agg['Quality'].unique():
             self.assertIn(quality.lower(), ['high', 'medium'])
@@ -121,18 +121,7 @@ class TestPapyrusDataset(unittest.TestCase):
 
     def test_all_quality_human_adenosine_receptors_ic50(self):
         # 1) Obtain data through the functional API
-        fn_data = self._read_papyrus()
-        fn_protein_data = self._read_protein_set()
-        # Keep human targets
-        fn_filter1 = preprocess.keep_organism(fn_data, fn_protein_data,
-                                              organism='Homo sapiens (Human)')
-        # Keep adenosine receptors
-        fn_filter2 = preprocess.keep_protein_class(fn_filter1, fn_protein_data,
-                                                   classes={'l5': 'Adenosine receptor'})
-        # Keep IC50
-        fn_filter3 = preprocess.keep_type(fn_filter2, activity_types='ic50')
-        # Aggregate the data
-        fn_data_agg = preprocess.consume_chunks(fn_filter3, progress=(not self.plusplus))
+        fn_data_agg = self._functional('all_quality_human_adenosine_receptors_ic50')
         # 2) Obtain data through the object-oriented API
         oop_data_agg = (self._new_dataset()
                         .keep_organism('Homo sapiens (Human)')
@@ -141,6 +130,7 @@ class TestPapyrusDataset(unittest.TestCase):
                         .aggregate(progress=(not self.plusplus)))
         # 3) Ensure datasets are equal
         self.assertDataFrameEqual(fn_data_agg, oop_data_agg)
+        self.assertEnoughRows(oop_data_agg, 'all_quality_human_adenosine_receptors_ic50')
         del fn_data_agg
         # 4) Test values
         self.assertEqual(
@@ -157,22 +147,7 @@ class TestPapyrusDataset(unittest.TestCase):
 
     def test_chembl_mouse_cc_chemokine_receptors_ki_and_kd(self):
         # 1) Obtain data through the functional API
-        fn_data = self._read_papyrus()
-        fn_protein_data = self._read_protein_set()
-        # Keep ChEMBL data
-        fn_filter1 = preprocess.keep_source(fn_data, 'chembl')
-        # Keep human targets
-        fn_filter2 = preprocess.keep_organism(fn_filter1, fn_protein_data,
-                                              organism='Mus musculus (Mouse)')
-        # Keep C-C chemokine receptors
-        fn_filter3 = preprocess.keep_protein_class(fn_filter2, fn_protein_data,
-                                                   classes={'l5': 'CC chemokine receptor'})
-        # Drop CCL2 and CCL5
-        fn_filter4 = preprocess.keep_not_match(fn_filter3, 'accession', ['P13500', 'P13501'])
-        # Keep IC50
-        fn_filter5 = preprocess.keep_type(fn_filter4, activity_types=['ki', 'kd'])
-        # Aggregate the data
-        fn_data_agg = preprocess.consume_chunks(fn_filter5, progress=(not self.plusplus))
+        fn_data_agg = self._functional('chembl_mouse_cc_chemokine_receptors_ki_and_kd')
         # 2) Obtain data through the object-oriented API
         oop_data_agg = (self._new_dataset()
                         .keep_source('chembl')
@@ -183,6 +158,7 @@ class TestPapyrusDataset(unittest.TestCase):
                         .aggregate(progress=(not self.plusplus)))
         # 3) Ensure datasets are equal
         self.assertDataFrameEqual(fn_data_agg, oop_data_agg)
+        self.assertEnoughRows(oop_data_agg, 'chembl_mouse_cc_chemokine_receptors_ki_and_kd')
         del fn_data_agg
         # 4) Test values
         self.assertEqual(len(oop_data_agg['source'].unique()), 1)
@@ -210,19 +186,8 @@ class TestPapyrusDataset(unittest.TestCase):
 
     def test_sharma_klaeger_christmann_egfr_specific_mutants_no_chirality(self):
         # 1) Obtain data through the functional API
-        fn_data = self._read_papyrus()
-        # Keep data related to the human EGFR from its accession
-        fn_filter1 = preprocess.keep_accession(fn_data, 'P00533')
-        # Keep specific mutants
-        fn_filter2 = preprocess.keep_match(fn_filter1, 'target_id', ['P00533_L858R', 'P00533_L861Q'])
-        # Keep only molecules without chiral centers
-        fn_filter3 = preprocess.keep_contains(fn_filter2, 'InChIKey', 'UHFFFAOYSA')
-        # Keep data from the Sharma, Klaeger and Christmann-Franck datasets
-        fn_filter4 = preprocess.keep_source(fn_filter3, ['sharma', 'klaeger', 'christmann'])
-        # Keep only molecules without chiral centers
-        fn_filter5 = preprocess.keep_not_contains(fn_filter4, 'InChIKey', '-O$', regex=True)
-        # Aggregate the data
-        fn_data_agg = preprocess.consume_chunks(fn_filter5, progress=(not self.plusplus))
+        fn_data_agg = self._functional('sharma_klaeger_christmann_egfr_specific_mutants_no_chirality',
+                                       with_proteins=False)
         # 2) Obtain data through the object-oriented API
         oop_data_agg = (self._new_dataset()
                         .keep_accession('P00533')
@@ -233,6 +198,7 @@ class TestPapyrusDataset(unittest.TestCase):
                         .aggregate(progress=(not self.plusplus)))
         # 3) Ensure datasets are equal
         self.assertDataFrameEqual(fn_data_agg, oop_data_agg)
+        self.assertEnoughRows(oop_data_agg, 'sharma_klaeger_christmann_egfr_specific_mutants_no_chirality')
         del fn_data_agg
         # 4) Test values
         self.assertEqual(oop_data_agg['accession'].unique().item(), 'P00533')

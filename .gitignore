@@ -142,3 +142,5 @@ dnn_checkpoints/
 filtered_activities.csv
 filtered_activities.parquet
 Papyrus_*_FPSubSim2_*.h5
+# Papyrus test slices (tests/papyrus_slices.py)
+.papyrus-slices/
