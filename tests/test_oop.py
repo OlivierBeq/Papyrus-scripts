@@ -12,12 +12,15 @@ from itertools import product
 import numpy as np
 import polars as pl
 import pystow
+import pytest
 from parameterized import parameterized, parameterized_class
 from polars.testing import assert_frame_equal
 
 from src.papyrus_scripts import PapyrusDataset, preprocess, reader
 from tests.papyrus_scenarios import SCENARIOS, YEAST, YEAST_PGK
 from tests.papyrus_slices import install_slices, remove_new_files_at_exit, revisions, slice_root
+
+pytestmark = pytest.mark.slices
 
 #: Run on the complete releases
 FULL_DATA = os.environ.get('PAPYRUS_FULL_DATA') == '1'

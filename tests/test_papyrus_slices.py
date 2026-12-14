@@ -209,6 +209,7 @@ def installed():
     return ps.install_slices()
 
 
+@pytest.mark.slices
 @pytest.mark.parametrize('version', ps.revisions())
 def test_installed_slices_are_sorted_by_molecule(version, installed):
     unsorted = ps.unsorted_files(TABLE)

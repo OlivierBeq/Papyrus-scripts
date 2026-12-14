@@ -12,11 +12,14 @@ import unittest
 
 import polars as pl
 import pyarrow.parquet as pq
+import pytest
 from parameterized import parameterized_class
 
 from src.papyrus_scripts import reader
 from src.papyrus_scripts.utils import IO
 from tests import papyrus_slices
+
+pytestmark = pytest.mark.slices
 
 REAL_VERSION = os.environ.get('PAPYRUS_REAL_DATA_VERSION')
 if REAL_VERSION:
