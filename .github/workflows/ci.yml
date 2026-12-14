@@ -29,7 +29,32 @@ jobs:
       - run: pip install pyroma
       - run: pyroma .
 
+  # Download the Papyrus test slices once, cached until the slices or links change
+  papyrus-slices:
+    runs-on: ubuntu-latest
+    env:
+      PAPYRUS_SLICE_CACHE: .papyrus-slices
+    steps:
+      - uses: actions/checkout@v7
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: .papyrus-slices
+          key: papyrus-slices-${{ hashFiles('tests/papyrus_slices.py', 'tests/data/slice_bytes.json', 'src/papyrus_scripts/utils/links.json') }}
+          enableCrossOsArchive: true
+          lookup-only: true
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: pip install -e .
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: python -m tests.papyrus_slices download
+
   tests:
+    needs: papyrus-slices
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
@@ -45,8 +70,21 @@ jobs:
       - if: runner.os == 'macOS'
         run: brew install libomp
       - run: pip install -e ".[testing,dnn]" pytest-cov
-      - run: pytest tests/ --ignore=tests/test_oop.py --cov=src/papyrus_scripts --cov-report=term-missing -x
+      - uses: actions/cache/restore@v4
+        with:
+          path: .papyrus-slices
+          key: papyrus-slices-${{ hashFiles('tests/papyrus_slices.py', 'tests/data/slice_bytes.json', 'src/papyrus_scripts/utils/links.json') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      # Install every revision from the slices
+      - run: python -m tests.papyrus_slices
+        env:
+          PAPYRUS_SLICE_CACHE: .papyrus-slices
+          PAPYRUS_SLICE_ROOT: ${{ runner.temp }}/papyrus-slices
+      - run: pytest tests/ --cov=src/papyrus_scripts --cov-report=term-missing -x
         env:
           KMP_DUPLICATE_LIB_OK: "TRUE"
           OMP_NUM_THREADS: "1"
           VECLIB_MAXIMUM_THREADS: "1"
+          PAPYRUS_SLICE_CACHE: .papyrus-slices
+          PAPYRUS_SLICE_ROOT: ${{ runner.temp }}/papyrus-slices

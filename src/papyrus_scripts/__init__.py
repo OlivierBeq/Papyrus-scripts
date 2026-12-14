@@ -31,6 +31,7 @@ from .reader import (
                      read_protein_descriptors,
                      read_protein_set,
 )
+from .subsim_search import Fingerprint
 from .utils import IO, UniprotMatch
 from .utils.IO import PapyrusVersion
 from .utils.mol_reader import MolSupplier

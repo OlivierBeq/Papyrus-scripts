@@ -7,11 +7,19 @@ directory is redirected to a temporary folder, and offline fixture files
 (the ones shipped with the package) are used for version/alias resolution.
 """
 
+import ctypes
 import gzip
+import io
 import json
 import lzma
 import os
+import shutil
+import signal
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 import warnings
 from pathlib import Path
@@ -26,19 +34,7 @@ from src.papyrus_scripts.utils import IO
 
 
 class TestConvertXzToParquet(unittest.TestCase):
-    """convert_xz_to_parquet reads with pandas.read_csv(chunksize=...,
-    compression='xz') and writes each chunk via a streaming
-    pyarrow.parquet.ParquetWriter - no intermediate decompressed file ever
-    touches disk. Replaced an earlier implementation that decompressed to a
-    temp file first and used Polars' scan_csv(...).sink_parquet(...)
-    (falling back to splitting into row-bounded pieces above 2 GiB when
-    even that wasn't enough): benchmarked on an 8M-row/3.3 GB-decompressed
-    synthetic file, the old approach peaked at 3.2 GB RSS / 6.7 GB extra
-    disk vs. 379 MB RSS / 50 MB extra disk here, and separately OOM-killed
-    a real 39-47 GB Papyrus 3D bioactivity file (version 2024.09.1)
-    outright on a 31 GB-RAM machine - this implementation has no such
-    failure mode since it never materialises more than `chunksize` rows.
-    """
+    """convert_xz_to_parquet streams pandas.read_csv chunks to a ParquetWriter."""
 
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -47,15 +43,7 @@ class TestConvertXzToParquet(unittest.TestCase):
         self._tmpdir.cleanup()
 
     def test_unschema_dcolumn_with_late_na_does_not_crash(self):
-        # Regression test: real Papyrus releases have shipped columns
-        # absent from data_types.json (e.g. a "Year" column on the 3D
-        # bioactivity file of version 2024.09.1, holding literal "NA" for
-        # some rows). Unlike Polars, pandas has no nullable-by-default
-        # integer type - a numeric column containing NA/NaN upcasts to
-        # float64 rather than crashing, which is the expected, documented
-        # behavior here (not a bug): pass an explicit schema_overrides
-        # entry (e.g. pl.Int64, mapped to pandas' nullable "Int64") for any
-        # column that must stay integer-typed despite missing values.
+        # Upcast to float64
         years = [str(2000 + i % 20) for i in range(150)] + ['NA'] + ['2015'] * 10
         df = pl.DataFrame({
             'connectivity': [f'C{i}' for i in range(len(years))],
@@ -102,15 +90,7 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertEqual(result['Year'].to_list(), expected)
 
     def test_cross_chunk_dtype_drift_is_healed_by_forcing_string(self):
-        # A column not covered by schema_overrides can be inferred with a
-        # different uniform dtype in different chunks - here, with
-        # null_values=[] (so "NA" stays a literal string) and a tiny
-        # chunksize, one chunk's Year column is all-numeric (infers int64)
-        # while another holds the "NA" string (infers object/string).
-        # ParquetWriter would reject writing the second chunk against the
-        # first chunk's schema; convert_xz_to_parquet detects this before
-        # that happens and restarts the whole conversion with Year forced
-        # to 'string' from the first row, so it succeeds instead of raising.
+        # Year infers int64, then string
         years = [str(2000 + i % 20) for i in range(150)] + ['NA'] + ['2015'] * 10
         df = pl.DataFrame({
             'connectivity': [f'C{i}' for i in range(len(years))],
@@ -134,13 +114,6 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertEqual(list(Path(self._tmpdir.name).glob('drift.parquet*')), [out_path])
 
     def test_failed_conversion_leaves_no_file_at_output_path(self):
-        # Regression test: a conversion that OOM-killed partway through
-        # (real incident on the 3D bioactivity file of 2024.09.1) left a
-        # truncated, invalid file sitting at output_file - a hard kill
-        # skips all Python try/finally cleanup, so writing must happen
-        # under a different name, only renamed into place on success.
-        # A hard kill can't be simulated directly, so a write failure is
-        # forced deterministically instead, on the second chunk written.
         df = pl.DataFrame({
             'connectivity': [f'C{i}' for i in range(120)],
             'Year': [2000 + i % 20 for i in range(120)],
@@ -159,7 +132,9 @@ class TestConvertXzToParquet(unittest.TestCase):
                 raise OSError('simulated failure mid-write')
             return real_write_table(self, table, **kwargs)
 
+        # Pandas path
         with (
+            mock.patch.object(IO, '_x2p', None),
             mock.patch.object(pq.ParquetWriter, 'write_table', flaky_write_table),
             self.assertRaises(OSError),
         ):
@@ -171,6 +146,18 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertFalse(out_path.exists())
         # No stray temp files left behind either.
         self.assertEqual(list(Path(self._tmpdir.name).glob('crash.parquet*')), [])
+
+    @unittest.skipIf(IO._x2p is None, 'xz_to_parquet is not installed')
+    def test_failed_conversion_leaves_no_file_with_the_fast_converter(self):
+        xz_path = self._write_source('crash_fast.tsv.xz')
+        out_path = Path(self._tmpdir.name) / 'crash_fast.parquet'
+        with (
+            mock.patch.object(IO._x2p, 'convert', side_effect=OSError('simulated failure')),
+            self.assertRaises(OSError),
+        ):
+            IO.convert_xz_to_parquet(xz_path, out_path, separator='\t')
+        self.assertFalse(out_path.exists())
+        self.assertEqual(list(Path(self._tmpdir.name).glob('crash_fast.parquet*')), [])
 
     def test_null_values_override_disables_na_default(self):
         # Explicit null_values=[] must be respected as-is (e.g. so 'NA'
@@ -184,19 +171,51 @@ class TestConvertXzToParquet(unittest.TestCase):
         result = pl.read_parquet(out_path)
         self.assertEqual(result['label'].to_list(), ['NA', 'ok'])
 
+    def test_empty_field_in_numeric_column_with_null_values_kept(self):
+        # Empty integer fields are null, text keeps ''
+        df = pl.DataFrame({
+            'target_id': [f'P{i}_WT' for i in range(4)],
+            'HGNC_symbol': ['A', '', 'NA', 'D'],
+            'Length': ['100', '', '300', ''],
+        })
+        xz_path = Path(self._tmpdir.name) / 'proteins.tsv.xz'
+        with lzma.open(xz_path, 'wb') as fh:
+            fh.write(df.write_csv(separator='\t').encode())
+        out_path = Path(self._tmpdir.name) / 'proteins.parquet'
+
+        IO.convert_xz_to_parquet(
+            xz_path, out_path, separator='\t',
+            schema_overrides={
+                'target_id': pl.Utf8, 'HGNC_symbol': pl.Utf8, 'Length': pl.UInt16,
+            },
+            null_values=[], chunksize=2,
+        )
+        result = pl.read_parquet(out_path)
+        self.assertEqual(result.schema['Length'], pl.UInt16)
+        self.assertEqual(result['Length'].to_list(), [100, None, 300, None])
+        self.assertEqual(result['HGNC_symbol'].to_list(), ['A', '', 'NA', 'D'])
+        self.assertEqual(result['HGNC_symbol'].null_count(), 0)
+
+    def test_empty_field_in_float_column_with_null_values_kept(self):
+        df = pl.DataFrame({
+            'label': ['x', '', 'z'],
+            'value': ['1.5', '', '3.5'],
+        })
+        xz_path = Path(self._tmpdir.name) / 'floats.tsv.xz'
+        with lzma.open(xz_path, 'wb') as fh:
+            fh.write(df.write_csv(separator='\t').encode())
+        out_path = Path(self._tmpdir.name) / 'floats.parquet'
+
+        IO.convert_xz_to_parquet(
+            xz_path, out_path, separator='\t',
+            schema_overrides={'label': pl.Utf8, 'value': pl.Float64},
+            null_values=[],
+        )
+        result = pl.read_parquet(out_path)
+        self.assertEqual(result['value'].to_list(), [1.5, None, 3.5])
+        self.assertEqual(result['label'].to_list(), ['x', '', 'z'])
+
     def test_legitimately_quoted_multiline_field_is_reconstructed_not_split(self):
-        # Regression test for a bad "fix" that shipped and was reverted:
-        # some Papyrus columns (InChI_AuxInfo, doc_id/citation fields)
-        # legitimately hold values with an embedded literal '"' and even a
-        # literal newline, properly RFC4180-quoted (doubled "" for a literal
-        # quote, wrapped in "..." to allow embedded newlines) by the
-        # exporter. A prior change disabled quote handling entirely,
-        # believing stray quotes were corrupting row counts - confirmed on
-        # the real Papyrus++ file of 2022.08.1 that this was backwards:
-        # disabling quoting corrupted a genuine multi-line record
-        # (BXNJHAXVSOCGBA_on_P68400_WT) into 3 garbage fragment rows
-        # instead of the correct single reconstructed row. Default quoting
-        # must stay enabled and must correctly reconstruct this pattern.
         text = (
             'connectivity\tvalue\n'
             'C1\tnormal\n'
@@ -215,11 +234,6 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertEqual(result['value'][1], 'multi\nline value with a literal " quote inside')
 
     def test_small_chunksize_matches_large_chunksize(self):
-        # Every row is read and written chunk-by-chunk regardless of
-        # chunksize - a small chunksize (forcing many chunks for this
-        # ~500-row file) must produce output identical to a large one
-        # (a single chunk). schema_overrides pins 'Year' to a nullable
-        # dtype so per-chunk inference can't disagree between chunks.
         n = 500
         df = pl.DataFrame({
             'connectivity': [f'C{i}' for i in range(n)],
@@ -291,13 +305,6 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertEqual(result['count'].to_list(), list(range(120)))
 
     def test_int_schema_column_with_genuine_fraction_does_not_crash(self):
-        # Regression test: a real Papyrus release has shipped a column
-        # documented as integer in data_types.json that actually holds
-        # fraction-valued data for that release. Handing pandas the strict
-        # nullable integer dtype directly for such a column crashes its C
-        # parser outright ("TypeError: cannot safely cast non-equivalent
-        # float64 to int64") the instant it reaches such a value - the
-        # column must instead come out as Float64, losslessly.
         df = pl.DataFrame({
             'connectivity': [f'C{i}' for i in range(120)],
             'score': [i + 0.5 for i in range(120)],
@@ -317,11 +324,6 @@ class TestConvertXzToParquet(unittest.TestCase):
         self.assertEqual(result['score'].to_list(), [i + 0.5 for i in range(120)])
 
     def test_int_schema_fraction_appearing_in_a_later_chunk_is_healed(self):
-        # Same as above, but the fraction only appears well past the first
-        # chunk - by the time it's discovered, earlier chunks have already
-        # been written to the ParquetWriter with 'score' as Int64, so the
-        # whole conversion must restart with it forced to Float64 from the
-        # first row, exactly like the existing inferred-dtype drift healing.
         values = [float(i) for i in range(120)]
         values[100] = 100.5
         df = pl.DataFrame({
@@ -410,6 +412,385 @@ class TestConvertXzToParquet(unittest.TestCase):
 
         result = pq.read_table(out_path)
         self.assertEqual(result.num_rows, 0)
+
+
+class _StubXzToParquet:
+    """Stub for the xz_to_parquet module, recording calls and replaying progress."""
+
+    class SchemaError(RuntimeError):
+        pass
+
+    class CsvParseError(RuntimeError):
+        pass
+
+    def __init__(self, row_totals=(), raise_schema_error=False, raise_parse_error=False):
+        self.calls = []
+        self._row_totals = row_totals
+        self._raise_schema_error = raise_schema_error
+        self._raise_parse_error = raise_parse_error
+
+    def convert(self, input_path, output_path, **kwargs):
+        self.calls.append(kwargs)
+        if self._raise_schema_error:
+            raise self.SchemaError('file holds a column the schema does not name')
+        if self._raise_parse_error:
+            raise self.CsvParseError(
+                "value '0.5' of integer column 'value' (Int64) has non-zero decimals")
+        callback = kwargs.get('progress')
+        if callback is not None:
+            for running_total in self._row_totals:
+                callback({'rows': running_total, 'done': False})
+        Path(output_path).write_bytes(b'stub-parquet-bytes')
+        return {'rows_written': self._row_totals[-1] if self._row_totals else 0}
+
+
+class TestConvertXzToParquetDispatch(unittest.TestCase):
+    """convert_xz_to_parquet uses xz_to_parquet, falling back to pandas when needed."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.xz_path = Path(self._tmpdir.name) / 'test.tsv.xz'
+        frame = pl.DataFrame({
+            'connectivity': [f'C{i}' for i in range(20)],
+            'value': [float(i) for i in range(20)],
+        })
+        with lzma.open(self.xz_path, 'wb') as fh:
+            fh.write(frame.write_csv(separator='\t').encode())
+        self.out_path = Path(self._tmpdir.name) / 'test.parquet'
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    def test_forwards_the_expected_arguments(self):
+        stub = _StubXzToParquet()
+        schema = {'connectivity': pl.Utf8, 'value': pl.Float64}
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t',
+                schema_overrides=schema, default_dtype=pl.Float64,
+            )
+        self.assertEqual(len(stub.calls), 1)
+        kwargs = stub.calls[0]
+        self.assertEqual(kwargs['delimiter'], '\t')
+        self.assertEqual(kwargs['columns'], schema)
+        self.assertEqual(kwargs['default_dtype'], pl.Float64)
+        # A file may lack some schema columns
+        self.assertEqual(kwargs['missing_columns'], 'ignore')
+        # Some releases hold "1.0" in integer columns
+        self.assertTrue(kwargs['truncate_zero_decimals'])
+        # '' is rejected as an explicit null value
+        self.assertEqual(kwargs['null_values'], ['NA'])
+
+    def test_statistics_only_for_narrow_schemas(self):
+        narrow = _StubXzToParquet()
+        with mock.patch.object(IO, '_x2p', narrow):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t',
+                schema_overrides={f'c{i}': pl.Float64 for i in range(8)},
+            )
+        self.assertEqual(narrow.calls[0]['statistics'], 'chunk')
+
+        wide = _StubXzToParquet()
+        with mock.patch.object(IO, '_x2p', wide):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t',
+                schema_overrides={f'c{i}': pl.Float64 for i in range(500)},
+            )
+        self.assertEqual(wide.calls[0]['statistics'], 'none')
+
+    def test_dictionary_columns_are_forwarded(self):
+        stub = _StubXzToParquet()
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t',
+                dictionary_columns=['connectivity'],
+            )
+        self.assertEqual(stub.calls[0]['dictionary_encoding'], ['connectivity'])
+
+    def test_without_a_list_the_conversion_chooses_its_own_encodings(self):
+        stub = _StubXzToParquet()
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(self.xz_path, self.out_path, separator='\t')
+        # Absent rather than None, which xz_to_parquet rejects
+        self.assertNotIn('dictionary_encoding', stub.calls[0])
+
+    def test_on_progress_receives_deltas_not_running_totals(self):
+        stub = _StubXzToParquet(row_totals=(100, 250, 250, 400))
+        seen = []
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t',
+                on_progress=seen.append,
+            )
+        # A repeated running total is not reported
+        self.assertEqual(seen, [100, 150, 150])
+
+    def test_falls_back_when_empty_string_must_stay_a_value(self):
+        # xz_to_parquet always reads '' as null
+        stub = _StubXzToParquet()
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t', null_values=[],
+            )
+        self.assertEqual(stub.calls, [])
+        self.assertEqual(pl.read_parquet(self.out_path).height, 20)
+
+    def test_falls_back_when_package_is_not_installed(self):
+        with mock.patch.object(IO, '_x2p', None):
+            IO.convert_xz_to_parquet(self.xz_path, self.out_path, separator='\t')
+        self.assertEqual(pl.read_parquet(self.out_path).height, 20)
+
+    def test_schema_error_falls_back_instead_of_failing(self):
+        # Unknown columns are inferred by pandas rather than failing
+        stub = _StubXzToParquet(raise_schema_error=True)
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(self.xz_path, self.out_path, separator='\t')
+        self.assertEqual(len(stub.calls), 1)
+        result = pl.read_parquet(self.out_path)
+        self.assertEqual(result.height, 20)
+        self.assertEqual(result.columns, ['connectivity', 'value'])
+
+    def test_parse_error_falls_back_instead_of_failing(self):
+        # Pandas widens the column instead
+        stub = _StubXzToParquet(raise_parse_error=True)
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(self.xz_path, self.out_path, separator='\t')
+        self.assertEqual(len(stub.calls), 1)
+        self.assertEqual(pl.read_parquet(self.out_path).height, 20)
+
+    def test_the_fallback_announces_one_restart(self):
+        # The caller's progress bar is reset exactly once.
+        resets = []
+        stub = _StubXzToParquet(row_totals=(10, 20), raise_schema_error=True)
+        with mock.patch.object(IO, '_x2p', stub):
+            IO.convert_xz_to_parquet(
+                self.xz_path, self.out_path, separator='\t',
+                on_reset=lambda: resets.append(True),
+            )
+        self.assertEqual(resets, [True])
+
+
+class TestPapyrusFileLabel(unittest.TestCase):
+    """papyrus_file_label returns short progress-bar labels."""
+
+    def test_known_files_map_to_their_file_type(self):
+        cases = {
+            '05.7_combined_set_without_stereochemistry.tsv.xz': '2D_papyrus',
+            '05.7_combined_set_with_stereochemistry.tsv.xz': '3D_papyrus',
+            '05.7_combined_set_protein_targets.tsv.xz': 'proteins',
+            '05.7_combined_2D_moldescs_ECFP6.tsv.xz': '2D_fingerprint',
+            '05.7_combined_3D_moldescs_E3FP.tsv.xz': '3D_fingerprint',
+            '05.7_combined_2D_moldescs_CDDDs.tsv.xz': '2D_cddd',
+            '05.7_combined_2D_moldescs_mordred2D.tsv.xz': '2D_mordred',
+            '05.7_combined_2D_set_without_stereochemistry.sd.xz': '2D_structures',
+            '05.7_combined_protdescs_ProDEC.tsv.xz': 'proteins_prodec',
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(IO.papyrus_file_label(name), expected)
+
+    def test_unirep_is_one_label_under_both_spellings(self):
+        # The file was renamed between releases.
+        self.assertEqual(
+            IO.papyrus_file_label('05.5_combined_prot_embeddings_unirep.tsv.xz'), 'proteins_unirep')
+        self.assertEqual(
+            IO.papyrus_file_label('05.7_combined_protdescs_unirep.tsv.xz'), 'proteins_unirep')
+
+    def test_papyruspp_is_told_apart_from_the_2d_set_it_is_named_after(self):
+        self.assertEqual(
+            IO.papyrus_file_label('05.7++_combined_set_without_stereochemistry.tsv.xz'), 'papyrus++')
+
+    def test_label_is_the_same_whatever_the_extension(self):
+        for name in ('05.7_combined_set_without_stereochemistry.tsv.xz',
+                     '05.7_combined_set_without_stereochemistry.tsv.parquet',
+                     '05.7_combined_set_without_stereochemistry.tsv.gz'):
+            with self.subTest(name=name):
+                self.assertEqual(IO.papyrus_file_label(name), '2D_papyrus')
+
+    def test_full_path_is_accepted(self):
+        path = Path('/data/papyrus/2024.09.2/05.7_combined_set_protein_targets.tsv.xz')
+        self.assertEqual(IO.papyrus_file_label(path), 'proteins')
+
+    def test_unknown_file_keeps_its_name_less_prefix_and_extensions(self):
+        self.assertEqual(
+            IO.papyrus_file_label('05.7_combined_brand_new_thing.tsv.xz'),
+            'combined_brand_new_thing')
+        self.assertEqual(IO.papyrus_file_label('README.txt'), 'README')
+
+    def test_default_bar_label_is_the_short_one(self):
+        # A real class, as notebook_safe_ncols calls issubclass() on it
+        captured = []
+
+        class SpyTqdm(IO.tqdm):
+            def __init__(self, *args, **kwargs):
+                captured.append(kwargs.get('desc'))
+                kwargs['file'] = io.StringIO()  # keep the test output clean
+                super().__init__(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as d:
+            xz_path = Path(d) / '05.7_combined_set_protein_targets.tsv.xz'
+            with lzma.open(xz_path, 'wb') as fh:
+                fh.write(pl.DataFrame({'target_id': ['P1']}).write_csv(separator='\t').encode())
+            with mock.patch.object(IO, 'tqdm', SpyTqdm):
+                IO.convert_xz_to_parquet(
+                    xz_path, Path(d) / 'out.parquet', separator='\t', progress=True,
+                )
+        # A pandas fallback opens a second bar with the same label
+        self.assertTrue(captured)
+        self.assertEqual(set(captured), {'Converting proteins'})
+
+
+class TestReplaceWithRetry(unittest.TestCase):
+    """On Windows a new file may be held open briefly."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.root = Path(self._tmpdir.name)
+        self.source = self.root / 'db.h5.sorting'
+        self.target = self.root / 'db.h5'
+        self.source.write_bytes(b'new')
+        self.target.write_bytes(b'old')
+
+    def test_replaces_the_target(self):
+        IO.replace_with_retry(self.source, self.target)
+        self.assertEqual(self.target.read_bytes(), b'new')
+        self.assertFalse(self.source.exists())
+
+    def test_does_not_wait_when_the_first_attempt_works(self):
+        with mock.patch.object(IO.time, 'sleep') as mock_sleep:
+            IO.replace_with_retry(self.source, self.target)
+        mock_sleep.assert_not_called()
+
+    def test_retries_until_whatever_holds_the_file_lets_go(self):
+        attempts = []
+        real_replace = Path.replace
+
+        def flaky(self_path, target):
+            attempts.append(target)
+            if len(attempts) < 3:
+                raise PermissionError(13, 'Access is denied')
+            return real_replace(self_path, target)
+
+        with (
+            mock.patch.object(Path, 'replace', flaky),
+            mock.patch.object(IO.time, 'sleep') as mock_sleep,
+        ):
+            IO.replace_with_retry(self.source, self.target, attempts=5, delay=0.01)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+        self.assertEqual(self.target.read_bytes(), b'new')
+
+    def test_gives_up_with_a_message_naming_both_files(self):
+        with (
+            mock.patch.object(
+                Path, 'replace', side_effect=PermissionError(13, 'Access is denied')),
+            mock.patch.object(IO.time, 'sleep'),
+        ):
+            with self.assertRaises(PermissionError) as ctx:
+                IO.replace_with_retry(self.source, self.target, attempts=3, delay=0)
+        message = str(ctx.exception)
+        self.assertIn(self.source.name, message)
+        self.assertIn(self.target.name, message)
+        self.assertIn('3 attempts', message)
+
+    def test_keeps_the_original_error_as_the_cause(self):
+        original = PermissionError(13, 'Access is denied')
+        with (
+            mock.patch.object(Path, 'replace', side_effect=original),
+            mock.patch.object(IO.time, 'sleep'),
+        ):
+            with self.assertRaises(PermissionError) as ctx:
+                IO.replace_with_retry(self.source, self.target, attempts=1)
+        self.assertIs(ctx.exception.__cause__, original)
+
+    def test_other_errors_are_not_retried(self):
+        with mock.patch.object(IO.time, 'sleep') as mock_sleep:
+            with self.assertRaises(FileNotFoundError):
+                IO.replace_with_retry(self.root / 'absent', self.target)
+        mock_sleep.assert_not_called()
+
+
+class TestEveryProgressBarHasTheSameWidth(unittest.TestCase):
+    """Every progress bar sets ncols=PBAR_NCOLS so bars line up."""
+
+    @staticmethod
+    def _bar_calls(path: Path):
+        """Yield (lineno, call) for every tqdm()/trange() call in *path*."""
+        import ast
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = (
+                func.id if isinstance(func, ast.Name)
+                else func.attr if isinstance(func, ast.Attribute)
+                else None
+            )
+            if name in ('tqdm', 'trange'):
+                yield node.lineno, node
+
+    def test_every_bar_in_the_package_passes_ncols(self):
+        package = Path(IO.__file__).parent.parent
+        sources = sorted(package.rglob('*.py'))
+        self.assertTrue(sources, 'no package sources found')
+        missing = [
+            f'{path.relative_to(package)}:{lineno}'
+            for path in sources
+            for lineno, call in self._bar_calls(path)
+            if not any(kw.arg == 'ncols' for kw in call.keywords)
+        ]
+        self.assertEqual(missing, [], f'progress bars without ncols: {missing}')
+
+    def test_the_conversion_functions_default_to_the_shared_width(self):
+        import inspect
+        for func in (IO.convert_xz_to_parquet, IO._convert_xz_to_parquet_pandas,
+                     IO.convert_sd_to_parquet):
+            with self.subTest(func=func.__name__):
+                default = inspect.signature(func).parameters['ncols'].default
+                self.assertEqual(default, IO.PBAR_NCOLS)
+
+    def test_the_bar_is_as_wide_as_the_width_says(self):
+        bar = IO.tqdm(total=2, desc='Converting proteins',
+                      ncols=IO.PBAR_NCOLS, file=io.StringIO())
+        try:
+            bar.update(2)
+            self.assertEqual(len(str(bar)), IO.PBAR_NCOLS)
+        finally:
+            bar.close()
+
+
+class TestNaValuesByColumn(unittest.TestCase):
+    """_na_values_by_column makes '' null in numeric columns only."""
+
+    def test_returns_the_list_unchanged_when_it_already_covers_empty(self):
+        na_values = ['', 'NA']
+        result = IO._na_values_by_column(['a', 'b'], na_values, {'a': 'Int64'})
+        self.assertIs(result, na_values)
+
+    def test_returns_the_list_unchanged_without_a_non_text_column(self):
+        na_values = ['NA']
+        result = IO._na_values_by_column(['a', 'b'], na_values, {'a': 'string'})
+        self.assertIs(result, na_values)
+
+    def test_returns_the_list_unchanged_when_the_file_lacks_the_numeric_column(self):
+        # A file may lack some schema columns
+        na_values = ['NA']
+        result = IO._na_values_by_column(['a'], na_values, {'missing': 'Int64'})
+        self.assertIs(result, na_values)
+
+    def test_adds_empty_to_non_text_columns_only(self):
+        result = IO._na_values_by_column(
+            ['text', 'count', 'flag', 'unlisted'], ['NA'],
+            {'text': 'string', 'count': 'Int64', 'flag': 'boolean'},
+        )
+        # Every column is named, as keep_default_na=False
+        self.assertEqual(sorted(result), ['count', 'flag', 'text', 'unlisted'])
+        self.assertEqual(result['text'], ['NA'])
+        self.assertEqual(result['unlisted'], ['NA'])
+        self.assertEqual(result['count'], ['NA', ''])
+        self.assertEqual(result['flag'], ['NA', ''])
 
 
 class TestConvertSdToParquet(unittest.TestCase):
@@ -555,20 +936,197 @@ class TestDataTypeNameStringSchema(unittest.TestCase):
             'Activity_ID': pl.Utf8, 'pchembl_value_Mean': pl.Float64, 'N': pl.Int64,
         })
 
-    def test_load_data_type_schemas_reads_real_shipped_format(self):
-        with tempfile.TemporaryDirectory() as d:
-            version_dir = Path(d) / 'papyrus' / '2022.04.2'
-            version_dir.mkdir(parents=True)
-            with open(version_dir / 'data_types.json', 'w') as fh:
-                json.dump({
-                    'papyrus': {'Activity_ID': 'str', 'pchembl_value_Mean': 'float'},
-                    'ECFP6': {'connectivity': 'str', 'ECFP6_1': 'int'},
-                }, fh)
-            pv = IO.PapyrusVersion(version='2022.04.2')
-            module = IO.papyrus_version_module(pv, root_folder=d)
-            schemas = IO.load_data_type_schemas(module)
+
+class TestLoadDataTypeSchemas(unittest.TestCase):
+    """The schemas patch the data_types.json a release ships."""
+
+    #: A release's data_types.json, with a truncated and a mistyped key
+    SHIPPED = {
+        'mold2':      {'connectivity': 'float', 'D001': 'int', 'D002': 'float',
+                       'D900': 'int', 'D901': 'float'},
+        'mordred_2D': {'ABC': 'float', 'nAcid': 'int', 'TopoPSA(NO': 'float'},
+        'mordred_3D': {'InChIKey': 'object', 'ABC': 'int'},
+    }
+
+    def setUp(self):
+        self._old_pystow_home = os.environ.get('PYSTOW_HOME')
+        self._tmpdir = tempfile.TemporaryDirectory()
+        IO._set_root_folder(self._tmpdir.name)
+        IO._RELEASE_TYPES_CACHE.clear()
+
+    def tearDown(self):
+        IO._RELEASE_TYPES_CACHE.clear()
+        self._tmpdir.cleanup()
+        if self._old_pystow_home is None:
+            os.environ.pop('PYSTOW_HOME', None)
+        else:
+            os.environ['PYSTOW_HOME'] = self._old_pystow_home
+
+    def _module(self, version='2022.04.2', shipped=None):
+        """Return a version module with *shipped* as its data_types.json."""
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            pv = IO.PapyrusVersion(version=version)
+        module = IO.papyrus_version_module(pv, root_folder=self._tmpdir.name)
+        if shipped is not None:
+            (Path(module.base) / 'data_types.json').write_text(
+                json.dumps(shipped), encoding='utf-8',
+            )
+        return module
+
+    def test_listed_sections_need_no_downloaded_file(self):
+        # papyrus and proteins are fully listed by this project
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            schemas = IO.load_data_type_schemas(self._module())
         self.assertEqual(schemas['papyrus']['pchembl_value_Mean'], pl.Float64)
-        self.assertEqual(schemas['ECFP6']['ECFP6_1'], pl.Int64)
+        self.assertEqual(schemas['papyrus']['Activity_ID'], pl.Utf8)
+        self.assertEqual(schemas['proteins']['Length'], pl.UInt16)
+
+    def test_descriptor_dtypes_come_from_the_release(self):
+        # Many mordred and mold2 columns change dtype between releases.
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
+        self.assertEqual(s['mold2']['D900'], pl.Int64)
+        self.assertEqual(s['mold2']['D901'], pl.Float64)
+        self.assertEqual(s['mordred_2D']['ABC'], pl.Float64)
+        self.assertEqual(s['mordred_3D']['ABC'], pl.Int64)
+
+    def test_this_project_narrows_what_the_release_leaves_wide(self):
+        # Counts within 0..255
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
+        self.assertEqual(s['mold2']['D001'], pl.UInt8)
+        self.assertEqual(s['mordred_2D']['nAcid'], pl.UInt8)
+        self.assertEqual(s['mordred_3D']['nAcid'], pl.UInt8)
+
+    def test_a_fraction_is_kept_float_where_a_release_says_integer(self):
+        # Some releases type these 'int' although they hold fractions.
+        shipped = {'mordred_2D': {'MAXsssSiH': 'int', 'MINsssSiH': 'int', 'SsssSiH': 'int'}}
+        s = IO.load_data_type_schemas(self._module(shipped=shipped))
+        for col in ('MAXsssSiH', 'MINsssSiH', 'SsssSiH'):
+            self.assertEqual(s['mordred_2D'][col], pl.Float64)
+
+    def test_this_project_overrides_the_release(self):
+        # SHIPPED types mold2's join key 'float'; it is text.
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
+        self.assertEqual(s['mold2']['connectivity'], pl.Utf8)
+
+    def test_truncated_mordred_key_is_dropped(self):
+        # 'TopoPSA(NO)' is shipped truncated as 'TopoPSA(NO'
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
+        self.assertNotIn('TopoPSA(NO', s['mordred_2D'])
+        self.assertEqual(IO.data_type_section_default('mordred_2D'), pl.Float64)
+
+    def test_missing_release_file_warns_and_leaves_the_default(self):
+        with self.assertWarns(RuntimeWarning):
+            s = IO.load_data_type_schemas(self._module())
+        # Only the columns data_types.json lists are left.
+        self.assertNotIn('ABC', s['mordred_2D'])
+        self.assertEqual(s['mordred_2D']['nAcid'], pl.UInt8)
+        self.assertEqual(IO.data_type_section_default('mordred_2D'), pl.Float64)
+
+    def test_version_argument_locates_the_release_folder(self):
+        self._module(version='2022.04.2', shipped=self.SHIPPED)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            s = IO.load_data_type_schemas(version='2022.04.2')
+        self.assertEqual(s['mold2']['D900'], pl.Int64)
+
+    def test_accepts_a_papyrusversion_object(self):
+        # As passed by download_papyrus
+        self._module(version='2022.11.4', shipped=self.SHIPPED)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            pv = IO.PapyrusVersion(version='2022.11.4')
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            s = IO.load_data_type_schemas(version=pv)
+        self.assertEqual(s['mordred_2D']['ABC'], pl.Float64)
+
+    def test_old_format_version_key_resolves_too(self):
+        # '05.6' is the old name of 2022.11.4
+        self._module(version='05.6', shipped=self.SHIPPED)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            s = IO.load_data_type_schemas(version='05.6')
+        self.assertEqual(s['mold2']['D900'], pl.Int64)
+
+    def test_fills_gaps_the_released_schemas_leave(self):
+        # Columns no release types
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
+        self.assertEqual(s['CDDD']['connectivity'], pl.Utf8)      # absent from the shipped CDDD section
+        self.assertEqual(s['E3FP']['InChIKey'], pl.Utf8)
+        self.assertEqual(s['unirep']['target_id'], pl.Utf8)       # shipped section keys it TARGET_NAME
+
+    def test_proteins_section_is_complete_though_never_shipped(self):
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))['proteins']
+        self.assertEqual(s['target_id'], pl.Utf8)
+        self.assertEqual(s['Length'], pl.UInt16)
+        self.assertEqual(s['Sequence'], pl.Utf8)
+
+    def test_narrow_sections_are_enumerated_in_full(self):
+        # reader.py passes 'papyrus' to the Polars scan, so it must be complete
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
+        self.assertEqual(len(s['papyrus']), 32)
+        for col in ('TID', 'doc_id', 'Year', 'all_doc_ids', 'all_years'):
+            self.assertIn(col, s['papyrus'])
+        # Some files write the year as '2011.0'; it is still a whole number.
+        self.assertEqual(s['papyrus']['Year'], pl.UInt16)
+        self.assertEqual(s['papyrus']['pchembl_value_N'], pl.UInt16)
+        # These hold semicolon-joined values such as '0;0;1;0'.
+        for col in ('type_IC50', 'type_EC50', 'type_KD', 'type_Ki'):
+            self.assertEqual(s['papyrus'][col], pl.Utf8)
+
+    def test_wide_sections_collapse_to_a_section_default(self):
+        # A section whose columns share one dtype lists only its exceptions.
+        s = IO.load_data_type_schemas(self._module(shipped=self.SHIPPED))
+        self.assertEqual(list(s['ECFP6']), ['connectivity'])
+        self.assertEqual(list(s['prodec']), ['target_id'])
+        self.assertEqual(IO.data_type_section_default('ECFP6'), pl.UInt8)
+        self.assertEqual(IO.data_type_section_default('prodec'), pl.Float64)
+
+    def test_fingerprint_bits_are_narrowed_to_uint8(self):
+        # Papyrus declares all 2048 bits as 'int', but they are 0 or 1.
+        self.assertEqual(IO.data_type_section_default('E3FP'), pl.UInt8)
+
+    def test_unknown_release_warns(self):
+        with self.assertWarns(RuntimeWarning):
+            schemas = IO.load_data_type_schemas(version='2099.01.1')
+        self.assertEqual(schemas['papyrus']['Activity_ID'], pl.Utf8)
+
+    def test_section_default_is_none_for_unknown_section(self):
+        self.assertIsNone(IO.data_type_section_default('not_a_section'))
+
+    def test_papyrus_names_the_columns_worth_a_dictionary(self):
+        columns = IO.data_type_section_dictionary('papyrus')
+        self.assertIsNotNone(columns)
+        # Few distinct values
+        for col in ('Quality', 'relation', 'Year', 'source'):
+            self.assertIn(col, columns)
+        # Nearly unique per row
+        self.assertNotIn('Activity_ID', columns)
+        # Structures are added per file type
+        self.assertNotIn('SMILES', columns)
+
+    def test_sections_without_a_measured_list_choose_per_column(self):
+        for section in ('mordred_2D', 'CDDD', 'unirep', 'not_a_section'):
+            self.assertIsNone(IO.data_type_section_dictionary(section))
+
+    def test_dictionary_columns_are_a_copy(self):
+        first = IO.data_type_section_dictionary('papyrus')
+        first.append('mutated')
+        self.assertNotIn('mutated', IO.data_type_section_dictionary('papyrus'))
+
+    def test_every_dictionary_column_is_a_papyrus_column(self):
+        # A typo would silently lose the encoding
+        schema = IO.load_data_type_schemas()['papyrus']
+        for col in IO.data_type_section_dictionary('papyrus'):
+            self.assertIn(col, schema)
+
+    def test_the_repo_file_stays_a_patch(self):
+        # It corrects the released schemas, not restates them.
+        self.assertLess(IO._DATA_TYPES_FILE.stat().st_size, 32 * 1024)
 
 
 class TestTypeEncoderDecoder(unittest.TestCase):
@@ -679,12 +1237,20 @@ class TestDiskSpace(unittest.TestCase):
             self.assertGreater(IO.get_disk_space(d), 0)
 
     def test_enough_disk_space_true_for_tiny_requirement(self):
-        with tempfile.TemporaryDirectory() as d:
-            self.assertTrue(IO.enough_disk_space(d, required=1))
+        # Faked: on a nearly full disk even a tiny request is refused.
+        usage = shutil._ntuple_diskusage(total=1000, used=100, free=900)
+        with mock.patch.object(IO.shutil, 'disk_usage', return_value=usage):
+            self.assertTrue(IO.enough_disk_space('ignored', required=1))
 
     def test_enough_disk_space_false_for_huge_requirement(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertFalse(IO.enough_disk_space(d, required=10 ** 18))
+
+    def test_enough_disk_space_false_when_only_the_margin_would_be_left(self):
+        usage = shutil._ntuple_diskusage(total=1000, used=850, free=150)
+        with mock.patch.object(IO.shutil, 'disk_usage', return_value=usage):
+            # 150 free - 60 needed = 90, under the 10% of 1000 kept spare.
+            self.assertFalse(IO.enough_disk_space('ignored', required=60))
 
 
 class TestHttpSessionHelpers(unittest.TestCase):
@@ -824,6 +1390,46 @@ class TestGetPapyrusLinksAndAliases(unittest.TestCase):
         self.assertEqual(self._aliases_path.read_text(), response.text)
 
 
+class TestVersionFileTypes(unittest.TestCase):
+    """Against the real (offline) links.json shipped with the package."""
+
+    def test_lists_the_file_types_a_release_ships(self):
+        shipped = IO.version_file_types('2024.09.2')
+        self.assertIn('proteins_prodec', shipped)
+        self.assertIn('2D_papyrus', shipped)
+
+    def test_prodec_is_absent_from_releases_that_predate_it(self):
+        for version in ('2022.04.2', '2022.08.3'):
+            with self.subTest(version=version):
+                self.assertNotIn('proteins_prodec', IO.version_file_types(version))
+
+    def test_accepts_a_papyrus_version_object(self):
+        pv = IO.PapyrusVersion(version='2024.09.2')
+        self.assertEqual(IO.version_file_types(pv), IO.version_file_types('2024.09.2'))
+
+    def test_old_format_key_resolves_to_the_same_release(self):
+        self.assertEqual(IO.version_file_types('05.7'), IO.version_file_types('2024.09.2'))
+
+    def test_notice_fields_are_not_reported_as_files(self):
+        links = {'2024.09.2': {'__deprecated__': 'gone', 'proteins': {}}}
+        with mock.patch.object(IO, 'get_papyrus_links', return_value=links):
+            self.assertEqual(IO.version_file_types('2024.09.2'), frozenset({'proteins'}))
+
+    def test_unknown_release_yields_none_rather_than_an_empty_set(self):
+        # Unknown is not the same as a release that ships nothing.
+        with mock.patch.object(IO, 'get_papyrus_links', return_value={}):
+            self.assertIsNone(IO.version_file_types('2024.09.2'))
+
+    def test_unreadable_links_file_yields_none(self):
+        with mock.patch.object(IO, 'get_papyrus_links', side_effect=OSError):
+            self.assertIsNone(IO.version_file_types('2024.09.2'))
+
+    def test_offline_by_default(self):
+        with mock.patch.object(IO, 'new_session') as mock_new_session:
+            IO.version_file_types('2024.09.2')
+        mock_new_session.assert_not_called()
+
+
 class TestPapyrusVersion(unittest.TestCase):
     """These rely on the real (offline) aliases.json shipped with the package.
 
@@ -844,12 +1450,7 @@ class TestPapyrusVersion(unittest.TestCase):
         self.assertEqual(v.version_old_fmt, '05.4')
 
     def test_resolve_by_old_format_version_does_not_warn(self):
-        # Regression test: every old-format string maps to exactly one
-        # revision, so selecting it isn't resolving any real ambiguity -
-        # it used to warn "revision not provided" regardless, which fired
-        # on every call that resolves an already-downloaded old-format
-        # version (e.g. via get_downloaded_versions), not just on genuinely
-        # underspecified input.
+        # An old-format string maps to exactly one revision: no warning
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             IO.PapyrusVersion(version='05.4')
@@ -940,11 +1541,7 @@ class TestPapyrusVersion(unittest.TestCase):
             IO.PapyrusVersion(version='2022.11.5')
 
     def test_double_digit_revision_compared_numerically_not_lexicographically(self):
-        # Regression test: revision.max() on the string 'revision' column
-        # used to pick the lexicographically greatest string ('9' > '10'),
-        # not the numerically greatest one. Simulate an alias that has
-        # reached a double-digit revision and check every code path that
-        # calls max()/comparisons on 'revision' resolves to '10', not '9'.
+        # Revisions must compare numerically ('10' > '9')
         original = IO.PapyrusVersion.aliases
         alias = original.iloc[0]['alias']
         extra = original.iloc[[0]].copy()
@@ -1087,13 +1684,7 @@ class TestProcessDataVersion(unittest.TestCase):
         self.assertFalse(IO.is_local_version_available('05.6', root_folder=self._tmpdir.name))
 
     def test_latest_falls_back_to_locally_downloaded_latest(self):
-        # Regression test: process_data_version('latest') used to construct
-        # PapyrusVersion(version='latest'), which resolves against the
-        # *globally* known aliases table regardless of what's downloaded -
-        # contradicting its own docstring's claim that 'latest' "resolves to
-        # the newest downloaded version." Requesting 'latest' used to raise
-        # ValueError whenever the globally newest release (05.7/2024.09.2)
-        # hadn't been downloaded yet, even though older versions were present.
+        # 'latest' must resolve against the downloaded versions
         self._write_downloaded_versions(['05.4', '05.5'])  # 05.7 is the true latest release
         with warnings.catch_warnings():
             warnings.simplefilter('ignore', FutureWarning)
@@ -1101,9 +1692,7 @@ class TestProcessDataVersion(unittest.TestCase):
         self.assertEqual(v.version_old_fmt, '05.5')
 
     def test_is_local_version_available_false_on_invalid_version(self):
-        # Regression-shaped test: an unresolvable version string must be
-        # reported as "not available" (False), not propagate the ValueError
-        # PapyrusVersion(...) raises while constructing it.
+        # An unresolvable version is reported as unavailable
         self.assertFalse(
             IO.is_local_version_available('not_a_real_version', root_folder=self._tmpdir.name),
         )
@@ -1121,6 +1710,13 @@ class TestProcessDataVersion(unittest.TestCase):
         os.environ['PYSTOW_HOME'] = self._tmpdir.name
         IO._set_root_folder(None)
         self.assertNotIn('PYSTOW_HOME', os.environ)
+
+    def test_get_downloaded_versions_creates_no_directories(self):
+        # A read-only query must not create the data directory
+        empty = tempfile.TemporaryDirectory()
+        self.addCleanup(empty.cleanup)
+        self.assertEqual(IO.get_downloaded_versions(root_folder=empty.name), [])
+        self.assertEqual(list(Path(empty.name).iterdir()), [])
 
 
 class TestOnlineVersions(unittest.TestCase):
@@ -1190,12 +1786,7 @@ class TestGetNumRowsInFile(unittest.TestCase):
             )
 
     def test_root_folder_is_actually_used(self):
-        # Regression test: get_num_rows_in_file called
-        # papyrus_version_module(pv) without forwarding root_folder, whose
-        # own default (root_folder=None) triggers _set_root_folder(None),
-        # which *deletes* the PYSTOW_HOME env var this function had just set
-        # two lines earlier - so data_size.json was always read from the
-        # default pystow home, silently ignoring the caller's root_folder.
+        # get_num_rows_in_file must honour root_folder
         self._write_data_size({'papyrus_2D': 7})
         n = IO.get_num_rows_in_file(
             'bioactivities', is3D=False, version='05.4', plusplus=False,
@@ -1360,6 +1951,291 @@ class TestConvertGzToXz(unittest.TestCase):
                 IO.convert_gz_to_xz(src, dst)
         self.assertFalse(dst.exists())
         self.assertEqual(list(Path(self._tmpdir.name).glob('*.converting')), [])
+
+
+class TestEveryLongConversionStopsCleanlyOnCtrlC(unittest.TestCase):
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmpdir = Path(self._tmpdir.name)
+
+    def _leftovers(self):
+        return sorted(p.name for p in self.tmpdir.iterdir()
+                      if p.name.endswith(('.converting', '.decompressing', '.downloading')))
+
+    def _xz(self, name: str, payload: bytes) -> Path:
+        path = self.tmpdir / name
+        with lzma.open(path, 'wb') as fh:
+            fh.write(payload)
+        return path
+
+    def test_convert_xz_to_parquet_leaves_nothing_behind(self):
+        src = self._xz('in.tsv.xz', b'a\tb\n1\t2\n3\t4\n')
+        out = self.tmpdir / 'out.parquet'
+        with mock.patch.object(IO.pq, 'ParquetWriter', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                IO.convert_xz_to_parquet(src, out, progress=False)
+        self.assertFalse(out.exists())
+        self.assertEqual(self._leftovers(), [])
+
+    def test_convert_sd_to_parquet_leaves_nothing_behind(self):
+        mol = Chem.MolFromSmiles('CCO')
+        plain = self.tmpdir / 'mols.sd'
+        with Chem.SDWriter(str(plain)) as writer:
+            writer.write(mol)
+        src = self._xz('mols.sd.xz', plain.read_bytes())
+        plain.unlink()
+        out = self.tmpdir / 'mols.sd.parquet'
+        with mock.patch.object(IO.pq, 'ParquetWriter', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                IO.convert_sd_to_parquet(src, out, progress=False)
+        self.assertFalse(out.exists())
+        self.assertEqual(self._leftovers(), [])
+
+    def test_convert_gz_to_xz_leaves_nothing_behind(self):
+        src = self.tmpdir / 'in.tsv.gz'
+        with gzip.open(src, 'wb') as fh:
+            fh.write(b'hello')
+        out = self.tmpdir / 'out.tsv.xz'
+        with mock.patch.object(IO.lzma, 'open', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                IO.convert_gz_to_xz(src, out)
+        self.assertFalse(out.exists())
+        self.assertEqual(self._leftovers(), [])
+
+    def test_convert_xz_to_gz_leaves_nothing_behind(self):
+        src = self._xz('in2.tsv.xz', b'hello')
+        out = self.tmpdir / 'out2.tsv.gz'
+        with mock.patch.object(IO.gzip, 'open', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                IO.convert_xz_to_gz(src, out)
+        self.assertFalse(out.exists())
+        self.assertEqual(self._leftovers(), [])
+
+
+class TestInterruptWatcher(unittest.TestCase):
+    """InterruptWatcher turns a recorded Ctrl-C into a KeyboardInterrupt."""
+
+    def test_check_does_nothing_until_a_press_is_recorded(self):
+        watcher = IO.InterruptWatcher()
+        self.assertFalse(watcher.requested)
+        for _ in range(3):
+            watcher.check()  # must not raise
+
+    def test_check_raises_after_a_press(self):
+        watcher = IO.InterruptWatcher()
+        watcher.request()
+        self.assertTrue(watcher.requested)
+        with self.assertRaises(KeyboardInterrupt):
+            watcher.check()
+
+    def test_a_press_is_reported_once(self):
+        # A caller that catches it can carry on
+        watcher = IO.InterruptWatcher()
+        watcher.request()
+        with self.assertRaises(KeyboardInterrupt):
+            watcher.check()
+        self.assertFalse(watcher.requested)
+        watcher.check()
+
+    def test_a_press_recorded_from_another_thread_is_seen(self):
+        # The console handler runs on a thread Windows creates, not ours.
+        watcher = IO.InterruptWatcher()
+        thread = threading.Thread(target=watcher.request)
+        thread.start()
+        thread.join()
+        with self.assertRaises(KeyboardInterrupt):
+            watcher.check()
+
+
+class TestRearmPythonInterrupt(unittest.TestCase):
+    """rearm_python_interrupt puts Python's Ctrl-C handler back in place."""
+
+    def test_reinstalls_the_handler_python_believes_is_set(self):
+        installed = []
+        handler = signal.getsignal(signal.SIGINT)
+        with mock.patch.object(IO.signal, 'signal',
+                               side_effect=lambda num, h: installed.append((num, h))):
+            IO.rearm_python_interrupt()
+        self.assertEqual(installed, [(signal.SIGINT, handler)])
+
+    def test_leaves_a_non_python_handler_alone(self):
+        # SIG_DFL/SIG_IGN are not Python handlers
+        with mock.patch.object(IO.signal, 'getsignal', return_value=signal.SIG_DFL):
+            with mock.patch.object(IO.signal, 'signal') as mock_signal:
+                IO.rearm_python_interrupt()
+        mock_signal.assert_not_called()
+
+    def test_off_the_main_thread_it_is_a_no_op(self):
+        # signal.signal() raises ValueError off the main thread.
+        failures = []
+
+        def run():
+            try:
+                IO.rearm_python_interrupt()
+            except BaseException as exc:  # noqa: BLE001 - the point of the test
+                failures.append(exc)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+        self.assertEqual(failures, [])
+
+    def test_survives_a_platform_without_signal_support(self):
+        with mock.patch.object(IO.signal, 'getsignal', side_effect=OSError('no signals')):
+            IO.rearm_python_interrupt()  # must not raise
+
+
+class TestWatchForInterrupt(unittest.TestCase):
+    """watch_for_interrupt listens for Ctrl-C below the signal RDKit takes."""
+
+    def test_yields_a_watcher_that_starts_quiet(self):
+        with IO.watch_for_interrupt() as interrupted:
+            self.assertIsInstance(interrupted, IO.InterruptWatcher)
+            interrupted.check()  # must not raise
+
+    def test_rearms_pythons_handler_on_the_way_out(self):
+        with mock.patch.object(IO, 'rearm_python_interrupt') as mock_rearm:
+            with IO.watch_for_interrupt():
+                mock_rearm.assert_not_called()
+        mock_rearm.assert_called_once_with()
+
+    def test_rearms_pythons_handler_even_when_the_body_raises(self):
+        with mock.patch.object(IO, 'rearm_python_interrupt') as mock_rearm:
+            with self.assertRaises(KeyboardInterrupt):
+                with IO.watch_for_interrupt() as interrupted:
+                    interrupted.request()
+                    interrupted.check()
+        mock_rearm.assert_called_once_with()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'console handlers are Windows-only')
+    def test_the_console_handler_is_removed_afterwards(self):
+        registered = []
+        real_windll = ctypes.WinDLL
+
+        class FakeKernel32:
+            SetConsoleCtrlHandler = None
+
+        def fake_windll(name, **kwargs):
+            if name != 'kernel32':
+                return real_windll(name, **kwargs)
+            fake = FakeKernel32()
+
+            def set_handler(callback, add):
+                registered.append(bool(add))
+                return 1
+
+            fake.SetConsoleCtrlHandler = mock.MagicMock(side_effect=set_handler)
+            return fake
+
+        with mock.patch.object(IO.ctypes, 'WinDLL', side_effect=fake_windll):
+            with IO.watch_for_interrupt():
+                self.assertEqual(registered, [True])
+        self.assertEqual(registered, [True, False])
+
+    @unittest.skipUnless(sys.platform == 'win32', 'console handlers are Windows-only')
+    def test_a_process_without_a_console_still_gets_a_watcher(self):
+        # SetConsoleCtrlHandler fails in a GUI process or a service.
+        class FakeKernel32:
+            SetConsoleCtrlHandler = None
+
+        real_windll = ctypes.WinDLL
+
+        def fake_windll(name, **kwargs):
+            if name != 'kernel32':
+                return real_windll(name, **kwargs)
+            fake = FakeKernel32()
+            fake.SetConsoleCtrlHandler = mock.MagicMock(return_value=0)
+            return fake
+
+        with mock.patch.object(IO.ctypes, 'WinDLL', side_effect=fake_windll):
+            with IO.watch_for_interrupt() as interrupted:
+                interrupted.check()  # must not raise
+                self.assertIsInstance(interrupted, IO.InterruptWatcher)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'the hijack this works around is Windows-only')
+    def test_a_real_ctrl_c_is_caught_while_rdkit_holds_the_signal(self):
+        # RDKit's pattern fingerprinting swallows SIGINT; run in a child process.
+        result = _run_ctrl_c_child(_CTRL_C_RDKIT_CHILD)
+        self.assertIn('WATCHER FIRED', result, result)
+        self.assertNotIn('NEVER ARRIVED', result, result)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'the hijack this works around is Windows-only')
+    def test_rdkit_leaves_the_session_deaf_without_the_guard(self):
+        # Fails once RDKit stops taking the signal, so the guard can go.
+        result = _run_ctrl_c_child(_CTRL_C_RDKIT_CHILD, guarded=False)
+        self.assertIn('NEVER ARRIVED', result, result)
+
+
+#: Fingerprints in a loop and reports whether Ctrl-C reached it
+_CTRL_C_RDKIT_CHILD = '''
+import ctypes, os, sys, time
+sys.path.insert(0, {repo!r})
+# The parent starts us in a new process group, where Ctrl-C is off by
+# default; re-enable it so the event behaves like one typed at a console.
+ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
+
+from rdkit import Chem
+from rdkit.Chem.rdSubstructLibrary import (
+    CachedSmilesMolHolder, PatternHolder, SubstructLibrary)
+from src.papyrus_scripts.utils.IO import watch_for_interrupt
+
+GUARDED = {guarded!r}
+lib = SubstructLibrary(CachedSmilesMolHolder(), PatternHolder(2048))
+mol = Chem.MolFromSmiles('CC(=O)Oc1ccccc1C(=O)O')
+lib.AddMol(mol)          # hand RDKit the signal before the parent presses
+print('READY', flush=True)
+
+deadline = time.monotonic() + 8
+try:
+    with watch_for_interrupt() as interrupted:
+        while time.monotonic() < deadline:
+            if GUARDED:
+                interrupted.check()
+            lib.AddMol(mol)
+    print('NEVER ARRIVED', flush=True)
+except KeyboardInterrupt:
+    print('WATCHER FIRED', flush=True)
+'''
+
+
+def _run_ctrl_c_child(source: str, guarded: bool = True, timeout: float = 60.0) -> str:
+    """Run *source* in a child process, send it a real Ctrl-C, return its output."""
+    repo = str(Path(__file__).resolve().parents[1])
+    with tempfile.TemporaryDirectory() as tmpdir:
+        script = Path(tmpdir) / 'ctrl_c_child.py'
+        script.write_text(source.format(repo=repo, guarded=guarded), encoding='utf-8')
+        out_path = Path(tmpdir) / 'out.txt'
+        with open(out_path, 'w', encoding='utf-8') as out:
+            proc = subprocess.Popen(
+                [sys.executable, str(script)], cwd=repo, stdout=out,
+                stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+            # Wait for the child's loop
+            started = time.monotonic()
+            while time.monotonic() - started < 30:
+                if 'READY' in out_path.read_text(encoding='utf-8', errors='replace'):
+                    break
+                time.sleep(0.1)
+            time.sleep(0.5)
+            sent = ctypes.windll.kernel32.GenerateConsoleCtrlEvent(
+                signal.CTRL_C_EVENT, proc.pid,
+            )
+            if not sent:
+                # No console, e.g. on some CI hosts
+                proc.kill()
+                proc.wait()
+                raise unittest.SkipTest('this process has no console to send Ctrl-C from')
+            try:
+                proc.wait(timeout=timeout)
+                note = ''
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                note = '\n[child had to be killed]'
+        return out_path.read_text(encoding='utf-8', errors='replace') + note
 
 
 if __name__ == '__main__':

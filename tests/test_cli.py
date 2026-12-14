@@ -7,6 +7,7 @@ argument parsing/dispatch, not the functionality behind it.
 """
 
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -250,6 +251,107 @@ class TestConvertCommand(unittest.TestCase):
         result, to_gz, to_xz = self._run({'a.parquet': b''}, '--format', 'gzip')
         self.assertNotEqual(result.exit_code, 0)
         self.assertIsInstance(result.exception, FileNotFoundError)
+
+
+class TestHelpListsVersions(unittest.TestCase):
+    """--help lists the available Papyrus versions."""
+
+    #: Two versions and an old-style alias
+    LINKS = {'05.4': {}, '2022.04.1': {}, '2022.04.2': {}}
+    LOCAL = ['2022.04.1']
+
+    HEADING = re.compile(r'Papyrus versions available (?:locally|for download):\n\n')
+
+    def _help(self, command, local=None):
+        runner = CliRunner()
+        local_versions = [MagicMock(version=v) for v in (self.LOCAL if local is None else local)]
+        with (
+            patch('src.papyrus_scripts.cli.get_papyrus_links', return_value=self.LINKS),
+            patch('src.papyrus_scripts.cli.get_downloaded_versions',
+                  return_value=local_versions),
+        ):
+            result = runner.invoke(main, [command, '--help'])
+        self.assertEqual(result.exit_code, 0, result.output)
+        return result.output
+
+    def _epilog(self, output):
+        """Text after the version heading."""
+        parts = self.HEADING.split(output)
+        self.assertEqual(len(parts), 2, f'no version section in:\n{output}')
+        return parts[1]
+
+    def _listed(self, output):
+        """Listed versions, without notes."""
+        return self._epilog(output).split('\n\n')[0].split()
+
+    def test_download_lists_every_downloadable_version(self):
+        output = self._help('download')
+        self.assertIn('Papyrus versions available for download:', output)
+        self.assertEqual(self._listed(output), ['2022.04.1', '2022.04.2'])
+
+    def test_download_never_queries_the_network(self):
+        """--help reads the bundled links.json."""
+        with (
+            patch('src.papyrus_scripts.cli.get_papyrus_links',
+                  return_value=self.LINKS) as mock_links,
+            patch('src.papyrus_scripts.cli.get_downloaded_versions', return_value=[]),
+        ):
+            result = CliRunner().invoke(main, ['download', '--help'])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertTrue(mock_links.call_args.kwargs['offline'])
+
+    def test_local_commands_list_only_downloaded_versions(self):
+        for command in ('clean', 'pdbmatch', 'fpsubsim2', 'convert', 'test-real-data'):
+            with self.subTest(command=command):
+                output = self._help(command)
+                self.assertIn('Papyrus versions available locally:', output)
+                self.assertEqual(self._listed(output), ['2022.04.1'])
+
+    def test_old_style_names_are_paired_with_their_canonical_version(self):
+        output = self._help('download')
+        self.assertIn('05.4 = 2022.04.2', output)
+        self.assertNotIn('05.4', self._listed(output))
+
+    def test_all_is_only_offered_where_it_is_understood(self):
+        self.assertIn("'all'", self._epilog(self._help('download')))
+        self.assertIn("'all'", self._epilog(self._help('clean')))
+        self.assertNotIn("'all'", self._epilog(self._help('pdbmatch')))
+
+    def test_empty_local_list_points_at_download(self):
+        output = self._help('convert', local=[])
+        self.assertIn('Papyrus versions available locally:', output)
+        self.assertIn("run 'papyrus download' first", output)
+
+    def test_unreadable_caches_still_render_help(self):
+        """Broken caches must not break --help."""
+        runner = CliRunner()
+        with (
+            patch('src.papyrus_scripts.cli.get_papyrus_links', side_effect=OSError),
+            patch('src.papyrus_scripts.cli.get_downloaded_versions', side_effect=OSError),
+        ):
+            for command in ('download', 'convert'):
+                with self.subTest(command=command):
+                    result = runner.invoke(main, [command, '--help'])
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    self.assertIn('Papyrus versions', result.output)
+
+
+class TestFpsubsim2IndirOption(unittest.TestCase):
+
+    def test_short_and_long_flags_are_separate_options(self):
+        indir = main.commands['fpsubsim2'].params[0]
+        self.assertEqual(indir.name, 'indir')
+        self.assertEqual(indir.opts, ['-i', '--indir'])
+
+    def test_indir_reaches_fpsubsim2(self):
+        runner = CliRunner()
+        with patch('src.papyrus_scripts.cli.FPSubSim2') as mock_cls:
+            result = runner.invoke(main, [
+                'fpsubsim2', '-i', 'somewhere', '-o', 'foo.h5', '-F', 'none',
+            ])
+        self.assertEqual(result.exit_code, 0, result.output)
+        create = mock_cls.return_value.create_from_papyrus
+        self.assertEqual(create.call_args.kwargs['root_folder'], 'somewhere')
 
 
 class TestTestRealDataCommand(unittest.TestCase):

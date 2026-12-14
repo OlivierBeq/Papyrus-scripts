@@ -8,6 +8,7 @@ No real Papyrus data or network access is needed.
 """
 
 import io
+import lzma
 import os
 import queue
 import tempfile
@@ -18,11 +19,42 @@ import warnings
 import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import polars as pl
 import requests
 
 from src.papyrus_scripts import download
+
+_CPU_COUNT_PATCH = None
+_DISK_SPACE_PATCH = None
+
+#: Unpatched usable_cpu_count
+_REAL_USABLE_CPU_COUNT = download.usable_cpu_count
+
+
+def setUpModule():
+    """Pin the core count so the converter process is used."""
+    global _CPU_COUNT_PATCH, _DISK_SPACE_PATCH
+    _CPU_COUNT_PATCH = patch('src.papyrus_scripts.download.usable_cpu_count', return_value=2)
+    _CPU_COUNT_PATCH.start()
+    # The real check may prompt with input()
+    _DISK_SPACE_PATCH = patch('src.papyrus_scripts.download.enough_disk_space', return_value=True)
+    _DISK_SPACE_PATCH.start()
+
+
+def tearDownModule():
+    for p in (_CPU_COUNT_PATCH, _DISK_SPACE_PATCH):
+        if p is not None:
+            p.stop()
+
+
+def _terminate(process):
+    """Leave no worker behind."""
+    if process.is_alive():
+        process.terminate()
+        process.join(timeout=10)
 
 
 def make_version(key):
@@ -52,6 +84,38 @@ class TestSizeForFtype(unittest.TestCase):
     def test_missing_key_returns_none(self):
         self.assertIsNone(download._size_for_ftype({}, 'papyrus++'))
         self.assertIsNone(download._size_for_ftype({}, '3D_papyrus'))
+
+
+class TestDictionaryColumns(unittest.TestCase):
+
+    def test_combined_sets_add_the_structure_columns(self):
+        for ftype in ('2D_papyrus', '3D_papyrus'):
+            columns = download._dictionary_columns(ftype, 'papyrus')
+            self.assertIn('SMILES', columns)
+            self.assertIn('InChIKey', columns)
+            self.assertIn('Quality', columns)  # still the section's own
+
+    def test_papyrus_plus_plus_keeps_the_section_list_alone(self):
+        columns = download._dictionary_columns('papyrus++', 'papyrus')
+        self.assertIn('Quality', columns)
+        # Structures barely repeat in Papyrus++
+        self.assertNotIn('SMILES', columns)
+
+    def test_no_column_is_listed_twice(self):
+        columns = download._dictionary_columns('2D_papyrus', 'papyrus')
+        self.assertEqual(len(columns), len(set(columns)))
+
+    def test_sections_without_a_list_return_none(self):
+        self.assertIsNone(download._dictionary_columns('2D_mold2', 'mold2'))
+        self.assertIsNone(download._dictionary_columns('proteins', 'proteins'))
+
+    def test_unknown_file_type_returns_none(self):
+        self.assertIsNone(download._dictionary_columns('not_a_ftype', None))
+
+    def test_every_file_type_with_extras_maps_to_the_papyrus_section(self):
+        # Another section would silently drop them
+        for ftype in download._EXTRA_DICTIONARY_BY_FTYPE:
+            self.assertEqual(download._SCHEMA_KEY_BY_FTYPE[ftype], 'papyrus')
 
 
 class TestPrintBanner(unittest.TestCase):
@@ -89,12 +153,7 @@ class TestPrintBanner(unittest.TestCase):
         self.assertTrue(lines[-1].startswith('└') and lines[-1].endswith('┘'))
 
     def test_title_row_aligns_with_body_rows_despite_the_emoji(self):
-        # Regression test: len() counts an emoji as one character, but
-        # terminals render it two columns wide - padding with plain
-        # .ljust() (len()-based) therefore under-pads the title row,
-        # visibly misaligning its right border relative to plain-text
-        # body rows. All rows (including rule lines) must occupy the same
-        # real display width.
+        # The emoji renders two columns wide
         output = self._render('📢', 'Some title', 'a plain body line')
         widths = {download._display_width(line) for line in output.splitlines() if line}
         self.assertEqual(len(widths), 1, f'rows have inconsistent display widths: {widths}')
@@ -203,12 +262,7 @@ class _StopEarlyError(Exception):
 
 
 class TestDownloadPapyrusStaleFormatNotice(unittest.TestCase):
-    """Regression test: the old-format-data notice always suggested
-    `papyrus clean --version all`, regardless of which old-format version(s)
-    were actually found on disk - wiping every locally downloaded version,
-    including ones with no old-format duplicate, when a user followed it
-    literally instead of just the stale one(s).
-    """
+    """The old-format notice suggests removing only stale versions."""
 
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -328,20 +382,26 @@ class TestDownloadPapyrusDiskSpaceCheck(unittest.TestCase):
         self.assertEqual(self.mocks['update_versions_json'].call_count, 2)
 
 
-class _FakeResponse:
-    def __init__(self, content: bytes):
+class _FakeResponseBase:
+    """The parts of requests.Response the download loop touches."""
+
+    status_code = 200
+
+    def raise_for_status(self):
+        return None
+
+
+class _FakeResponse(_FakeResponseBase):
+    def __init__(self, content: bytes, status_code: int = 200):
         self._content = content
+        self.status_code = status_code
 
     def iter_content(self, chunk_size):
         yield self._content
 
 
-class _SlowFakeResponse:
-    """Like _FakeResponse, but streams in several delayed chunks - so the
-    main download loop keeps polling _drain_progress_queue() for real wall
-    time, long enough for an earlier file's conversion to genuinely overlap
-    with this one still downloading.
-    """
+class _SlowFakeResponse(_FakeResponseBase):
+    """Streams delayed chunks so conversions overlap downloads."""
 
     def __init__(self, content: bytes, n_chunks: int = 5, delay: float = 0.08):
         self._content = content
@@ -401,15 +461,7 @@ class _FakeProcess:
 
 
 class TestDownloadPapyrusQueuesConversionsAsItGoes(unittest.TestCase):
-    """Regression test: download_papyrus used to download every requested
-    file first and only then convert tabular ones to Parquet in a separate,
-    later pass - so with several files queued, the very first conversion
-    waited for every other file to finish downloading first, however small
-    it was. Each tabular file must now be queued for conversion right after
-    it finishes downloading instead, interleaved with the remaining
-    downloads, and a sentinel must be queued only once every file has been
-    handled.
-    """
+    """Files are queued as they land, the sentinel last."""
 
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -521,12 +573,22 @@ class TestDownloadPapyrusQueuesConversionsAsItGoes(unittest.TestCase):
             tasks['2022.04.2++_combined_set_without_stereochemistry.tsv.xz']['total_rows'], 42,
         )
 
+    def test_queued_tasks_carry_the_dictionary_columns_of_their_file_type(self):
+        download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
+
+        task_queue = self._queues_created[0]
+        tasks = {t['fpath'].name: t for t in task_queue.items if t is not download._CONVERSION_DONE}
+        shared = tasks['2022.04.2++_combined_set_without_stereochemistry.tsv.xz']['dictionary_columns']
+        self.assertIn('Quality', shared)
+        # Structures barely repeat in Papyrus++
+        self.assertNotIn('SMILES', shared)
+        # No dictionary list: the conversion decides
+        self.assertIsNone(
+            tasks['2022.04.2_combined_set_protein_targets.tsv.xz']['dictionary_columns'],
+        )
+
     def test_queued_tasks_use_the_short_ftype_as_progress_bar_label(self):
-        # Regression test: the progress bar label used to be the real
-        # filename (e.g. "2022.04.2++_combined_set_without_stereochemistry.tsv"),
-        # long enough on its own to overflow the fixed bar width before the
-        # bar itself even starts. It must be the short ftype key from
-        # links.json (e.g. "papyrus++") instead.
+        # The bar label must be the short ftype, not the long filename.
         download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
 
         task_queue = self._queues_created[0]
@@ -672,16 +734,7 @@ class _EmptyErrorQueue:
 
 
 class TestDownloadPapyrusSingleConvertingProgressBar(unittest.TestCase):
-    """download_papyrus shows two simultaneous, position-pinned bars -
-    'Downloading version X' at position=0 and 'Converting files' at
-    position=1 - both owned and rendered by this (parent) process only,
-    which is tqdm's well-supported case for stacked bars (see
-    _convert_worker's docstring for the multi-*process* rendering that
-    was tried and reverted instead - a different failure mode that
-    doesn't apply to two bars from one process). The 'Converting files'
-    bar must be constructed exactly once, up front (alongside the
-    converter process), at position=1.
-    """
+    """The converting bar (position 1) is built once, up front."""
 
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -979,12 +1032,7 @@ class _SlowConsumerProcess:
             while True:
                 if first:
                     if self.first_delay:
-                        # Guarantee real backpressure regardless of thread
-                        # scheduling: leave the first task sitting
-                        # unconsumed in the maxsize=1 queue for a while, so
-                        # the producer (main thread) is certain to block on
-                        # its *next* put() before this thread ever calls
-                        # get().
+                        # Keep the maxsize=1 queue full so the producer blocks
                         time.sleep(self.first_delay)
                     first = False
                 task = self._task_queue.get()
@@ -1122,11 +1170,7 @@ class TestDownloadPapyrusBackpressureFeedback(unittest.TestCase):
     def test_shows_feedback_while_backpressured_instead_of_going_silent(self):
         download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=True)
 
-        # Some bar (download bar's postfix, or converting_pbar's
-        # description) must have received a non-empty, real (non-'?') live
-        # update reflecting actual conversion progress while task_queue.put()
-        # was blocked on the slow consumer - proving the wait is visible,
-        # not silent.
+        # Conversion progress must show while task_queue.put() is blocked
         statuses = [
             call.args[0]
             for m in self.pbar_mocks
@@ -1162,12 +1206,7 @@ class TestDownloadPapyrusShowsConversionProgressWhileStillDownloading(unittest.T
             zh.writestr('data_size.json', '{}')
         zip_bytes = zip_buf.getvalue()
 
-        # Both tabular files stream slowly (real wall time) - regardless of
-        # which one download_papyrus happens to download first (ordered_
-        # ftypes' order among non-readme/requirements files is set-iteration
-        # order, not guaranteed), the other one's still-active download
-        # overlaps with the first one's background conversion - the
-        # scenario the fix is about.
+        # Slow streams make downloads overlap with conversions
         content_by_url = {
             'https://example.org/readme': _FakeResponse(b'a readme'),
             'https://example.org/requirements': _FakeResponse(zip_bytes),
@@ -1287,14 +1326,6 @@ class TestDownloadPapyrusShowsConversionProgressWhileStillDownloading(unittest.T
         )
 
     def test_completion_triggers_a_single_refresh_not_two(self):
-        # Regression test: marking a file complete used to call
-        # set_description() (which forces its own unconditional refresh)
-        # immediately followed by update(1) (which forces another) - two
-        # consecutive cursor-repositioning writes for the same event, with
-        # nothing in between, which left the cursor one line off on Windows
-        # so the *next* redraw landed on a fresh line instead of
-        # overwriting in place. The description must now be set with
-        # refresh=False, letting update(1)'s own refresh be the only one.
         download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=True)
 
         converting_bars = [m for m in self.pbar_mocks if m._kwargs.get('desc') == 'Converting files']
@@ -1313,15 +1344,7 @@ class TestDownloadPapyrusShowsConversionProgressWhileStillDownloading(unittest.T
             )
 
     def test_download_bar_closes_after_converting_bar_not_before(self):
-        # Regression test: the download bar (position=0) used to close as
-        # soon as downloading finished, well before the still-active
-        # converting bar (position=1). tqdm's close() (leave=True, our
-        # default) writes an explicit, uncoordinated newline of its own
-        # after the bar's final state - a real newline a still-active
-        # position=1 bar has no way to account for in its own cursor math,
-        # permanently shifting it one row off for every redraw from that
-        # point on. Bars must close bottom-up: converting_pbar first, then
-        # the download bar last.
+        # Bars must close bottom-up.
         download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=True)
 
         download_bars = [m for m in self.pbar_mocks if 'Downloading version' in m._kwargs.get('desc', '')]
@@ -1361,7 +1384,9 @@ class TestConvertWorker(unittest.TestCase):
             'fpath': fpath,
             'parquet_path': Path(self._tmpdir.name) / f'{name}.tsv.parquet',
             'schema_overrides': None,
+            'default_dtype': None,
             'null_values': None,
+            'dictionary_columns': None,
             'total_rows': None,
             'desc': f'Converting {name}',
         }
@@ -1373,7 +1398,9 @@ class TestConvertWorker(unittest.TestCase):
             'fpath': fpath,
             'parquet_path': Path(self._tmpdir.name) / f'{name}.sd.parquet',
             'schema_overrides': None,
+            'default_dtype': None,
             'null_values': None,
+            'dictionary_columns': None,
             'total_rows': None,
             'desc': f'Converting {name}',
         }
@@ -1425,14 +1452,7 @@ class TestConvertWorker(unittest.TestCase):
         self.assertEqual(progress_queue.items, [])
 
     def test_progress_true_reports_start_chunk_and_done_messages(self):
-        # Regression test: _convert_worker used to render its own tqdm bars
-        # in this (separate) process, concurrently with the parent's own
-        # download-progress bar - two independent processes each doing
-        # position-relative cursor math with no shared notion of the
-        # terminal's actual state, which drifted out of sync and left
-        # stray blank lines behind over time. It must instead report
-        # progress via progress_queue for the parent (the only process
-        # that renders anything) to consume.
+        # The worker reports over progress_queue; the parent draws all bars.
         task = self._task('a')
         task['total_rows'] = 10
         task_queue = _FakeQueue()
@@ -1527,7 +1547,8 @@ class TestDownloadPapyrusConvertWorkerIntegration(unittest.TestCase):
         progress_queue = download.mp.Queue()
         task_queue.put({
             'fpath': fpath, 'parquet_path': parquet_path,
-            'schema_overrides': None, 'null_values': None,
+            'schema_overrides': None, 'default_dtype': None, 'null_values': None,
+            'dictionary_columns': None,
             'total_rows': 2, 'desc': 'Converting real.tsv.xz',
         })
         task_queue.put(download._CONVERSION_DONE)
@@ -1537,7 +1558,17 @@ class TestDownloadPapyrusConvertWorkerIntegration(unittest.TestCase):
             args=(task_queue, error_queue, progress_queue, True),
         )
         process.start()
-        process.join(timeout=60)
+        self.addCleanup(_terminate, process)
+
+        # Drain while it runs: a child does not exit until its queue is drained.
+        messages = []
+        deadline = time.monotonic() + 120
+        while process.is_alive() and time.monotonic() < deadline:
+            try:
+                messages.append(progress_queue.get(timeout=0.5))
+            except queue.Empty:
+                continue
+        process.join(timeout=30)
 
         self.assertEqual(process.exitcode, 0)
         self.assertIsNone(error_queue.get(timeout=5))
@@ -1545,8 +1576,7 @@ class TestDownloadPapyrusConvertWorkerIntegration(unittest.TestCase):
         self.assertTrue(parquet_path.is_file())
         self.assertEqual(pl.read_parquet(parquet_path).height, 2)
 
-        messages = []
-        while True:
+        while True:  # whatever it wrote just before exiting
             try:
                 messages.append(progress_queue.get(timeout=1))
             except queue.Empty:
@@ -2064,10 +2094,23 @@ class TestDownloadPapyrusFileAlreadyPresent(unittest.TestCase):
         (version_root / 'proteins.tsv.parquet').touch()
         with patch('src.papyrus_scripts.download.assert_sha256sum', return_value=True):
             download.download_papyrus(
-                outdir=self._tmpdir.name, version='2022.04.2', progress=True, keep_xz=True,
+                outdir=self._tmpdir.name, version='2022.04.2', progress=True,
                 nostereo=False, stereo=False, only_pp=False, descriptors=None,
             )
         self.assertNotIn('u:proteins', self.requested_urls)
+
+    def test_keep_xz_downloads_missing_xz_even_if_parquet_exists(self):
+        version_root = Path(self._tmpdir.name) / 'papyrus' / '2022.04.2'
+        version_root.mkdir(parents=True)
+        (version_root / 'proteins.tsv.parquet').touch()
+        with patch('src.papyrus_scripts.download.assert_sha256sum', return_value=True):
+            download.download_papyrus(
+                outdir=self._tmpdir.name, version='2022.04.2', progress=False, keep_xz=True,
+                nostereo=False, stereo=False, only_pp=False, descriptors=None,
+            )
+        self.assertIn('u:proteins', self.requested_urls)
+        self.assertTrue((version_root / 'proteins.tsv.xz').is_file())
+        self.assertTrue((version_root / 'proteins.tsv.parquet').is_file())
 
     def test_intact_file_on_disk_with_matching_hash_is_not_redownloaded(self):
         # progress=True also exercises the pbar.update() on this skip path.
@@ -2163,7 +2206,7 @@ class TestDownloadPapyrusFileAlreadyPresent(unittest.TestCase):
         # A dropped connection mid-stream must retry like a hash mismatch.
         attempts = {'n': 0}
 
-        class _ChunkErrorThenOkResponse:
+        class _ChunkErrorThenOkResponse(_FakeResponseBase):
             def iter_content(self, chunk_size):
                 attempts['n'] += 1
                 if attempts['n'] < 2:
@@ -2189,7 +2232,8 @@ class TestDownloadPapyrusFileAlreadyPresent(unittest.TestCase):
         version_root = Path(self._tmpdir.name) / 'papyrus' / '2022.04.2'
         self.assertTrue((version_root / 'proteins.tsv.xz').is_file())
 
-    def test_chunk_error_exhausts_retries_raises_and_cleans_up_truncated_file(self):
+    def test_chunk_error_exhausts_retries_raises_and_keeps_partial_for_resuming(self):
+        # The partial file is kept so the next run can resume it.
         def fake_get(url, **kwargs):
             self.requested_urls.append(url)
             if url == 'u:proteins':
@@ -2208,9 +2252,231 @@ class TestDownloadPapyrusFileAlreadyPresent(unittest.TestCase):
                 nostereo=False, stereo=False, only_pp=False, descriptors=None,
             )
         self.assertEqual(self.requested_urls.count('u:proteins'), download._RETRIES)
-        # No truncated file left behind to be mistaken for complete later.
+
+    def test_hash_mismatch_discards_the_file_instead_of_resuming_it(self):
+        # A complete-but-wrong file is not a valid prefix, so it is deleted.
+        seen_ranges = []
+
+        def fake_get(url, **kwargs):
+            self.requested_urls.append(url)
+            if url == 'u:proteins':
+                seen_ranges.append(kwargs.get('headers', {}).get('Range'))
+            content = self.zip_bytes if url == 'u:requirements' else b'x'
+            return _FakeResponse(content)
+
+        self.fake_session.get.side_effect = fake_get
+
+        def fake_sha(fpath, sha):
+            return fpath.name != 'proteins.tsv.xz'
+
+        with (
+            patch('src.papyrus_scripts.download.assert_sha256sum', side_effect=fake_sha),
+            self.assertRaises(OSError),
+        ):
+            download.download_papyrus(
+                outdir=self._tmpdir.name, version='2022.04.2', progress=False, keep_xz=True,
+                nostereo=False, stereo=False, only_pp=False, descriptors=None,
+            )
+        # Every attempt starts from scratch; none asks to resume.
+        self.assertEqual(seen_ranges, [None] * download._RETRIES)
         version_root = Path(self._tmpdir.name) / 'papyrus' / '2022.04.2'
         self.assertFalse((version_root / 'proteins.tsv.xz').exists())
+
+
+class TestDownloadPapyrusTimeoutAndResume(unittest.TestCase):
+    """Stalls raise; partial files resume with a Range request."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.body = b'0123456789'
+        self.files = {
+            '2022.04.2': {
+                'proteins': {
+                    'name': 'proteins.tsv.xz', 'url': 'u:proteins',
+                    'size': len(self.body), 'sha256': 'x',
+                },
+            },
+        }
+        self.version_root = Path(self._tmpdir.name) / 'papyrus' / '2022.04.2'
+        self.calls: list[dict] = []
+        self.fake_session = MagicMock()
+
+        patches = [
+            patch('src.papyrus_scripts.download.get_papyrus_links', return_value=self.files),
+            patch('src.papyrus_scripts.download.new_session', return_value=self.fake_session),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _run(self, **kwargs):
+        # disk_margin=0.0: avoid the low-disk-space prompt
+        download.download_papyrus(
+            outdir=self._tmpdir.name, version='2022.04.2', progress=False, keep_xz=True,
+            nostereo=False, stereo=False, only_pp=False, descriptors=None,
+            disk_margin=0.0, **kwargs,
+        )
+
+    def _record(self, url, **kwargs):
+        self.calls.append(kwargs)
+
+    def test_streaming_request_passes_a_timeout(self):
+        # Without a timeout, a silent server blocks forever
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return _FakeResponse(self.body)
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum', return_value=True):
+            self._run()
+        self.assertEqual(self.calls[0]['timeout'], download._TIMEOUT)
+        connect, read = download._TIMEOUT
+        self.assertGreater(connect, 0)
+        self.assertGreater(read, 0)
+
+    def test_first_attempt_sends_no_range(self):
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return _FakeResponse(self.body)
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum', return_value=True):
+            self._run()
+        self.assertEqual(self.calls[0].get('headers', {}), {})
+
+    def test_read_timeout_resumes_from_the_bytes_already_written(self):
+        class _StallThenFinish:
+            """Delivers 4 bytes, then stalls."""
+
+            status_code = 200
+
+            def __init__(self, chunks, status_code=200):
+                self._chunks = chunks
+                self.status_code = status_code
+
+            def raise_for_status(self):
+                return None
+
+            def iter_content(self, chunk_size):
+                yield from self._chunks
+                if self.status_code == 200:
+                    raise requests.exceptions.ReadTimeout('read timed out')
+
+        responses = [
+            _StallThenFinish([b'0123']),                    # stalls after 4 bytes
+            _StallThenFinish([b'456789'], status_code=206),  # resumes and completes
+        ]
+
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return responses[len(self.calls) - 1]
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum',
+                   side_effect=lambda fpath, sha: fpath.read_bytes() == self.body):
+            self._run()
+
+        self.assertEqual(len(self.calls), 2)
+        # The second attempt asks only for what is missing...
+        self.assertEqual(self.calls[1]['headers'], {'Range': 'bytes=4-'})
+        # ...and the result is appended, not written over the first 4 bytes.
+        self.assertEqual((self.version_root / 'proteins.tsv.xz').read_bytes(), self.body)
+
+    def test_partial_file_from_an_earlier_run_is_resumed(self):
+        # A previous run stalled and left a partial file.
+        self.version_root.mkdir(parents=True)
+        (self.version_root / 'proteins.tsv.xz').write_bytes(b'01234')
+
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return _FakeResponse(b'56789', status_code=206)
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum',
+                   side_effect=lambda fpath, sha: fpath.read_bytes() == self.body):
+            self._run()
+        self.assertEqual(self.calls[0]['headers'], {'Range': 'bytes=5-'})
+        self.assertEqual((self.version_root / 'proteins.tsv.xz').read_bytes(), self.body)
+
+    def test_server_ignoring_the_range_restarts_the_file(self):
+        # A 200 means the whole file is sent: it must not be appended.
+        self.version_root.mkdir(parents=True)
+        (self.version_root / 'proteins.tsv.xz').write_bytes(b'01234')
+
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return _FakeResponse(self.body, status_code=200)
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum',
+                   side_effect=lambda fpath, sha: fpath.read_bytes() == self.body):
+            self._run()
+        self.assertEqual(self.calls[0]['headers'], {'Range': 'bytes=5-'})
+        self.assertEqual((self.version_root / 'proteins.tsv.xz').read_bytes(), self.body)
+
+    def test_oversized_partial_file_is_discarded_rather_than_ranged(self):
+        # Longer than the published size: not resumable.
+        self.version_root.mkdir(parents=True)
+        (self.version_root / 'proteins.tsv.xz').write_bytes(b'0' * 99)
+
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return _FakeResponse(self.body)
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum',
+                   side_effect=lambda fpath, sha: fpath.read_bytes() == self.body):
+            self._run()
+        self.assertEqual(self.calls[0].get('headers', {}), {})
+        self.assertEqual((self.version_root / 'proteins.tsv.xz').read_bytes(), self.body)
+
+    def test_range_rejected_with_416_falls_back_to_a_full_download(self):
+        self.version_root.mkdir(parents=True)
+        (self.version_root / 'proteins.tsv.xz').write_bytes(b'01234')
+
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            if 'headers' in kwargs and kwargs['headers']:
+                err = requests.exceptions.HTTPError('416 Range Not Satisfiable')
+                err.response = SimpleNamespace(status_code=416)
+                raise err
+            return _FakeResponse(self.body)
+
+        self.fake_session.get.side_effect = fake_get
+        with patch('src.papyrus_scripts.download.assert_sha256sum',
+                   side_effect=lambda fpath, sha: fpath.read_bytes() == self.body):
+            self._run()
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls[0]['headers'], {'Range': 'bytes=5-'})
+        self.assertEqual(self.calls[1].get('headers', {}), {})
+        self.assertEqual((self.version_root / 'proteins.tsv.xz').read_bytes(), self.body)
+
+    def test_http_error_status_is_raised_instead_of_being_written_to_disk(self):
+        # An HTTP error body must never be written to the .xz file.
+        class _NotFound:
+            status_code = 404
+
+            def raise_for_status(self):
+                err = requests.exceptions.HTTPError('404 Not Found')
+                err.response = SimpleNamespace(status_code=404)
+                raise err
+
+            def iter_content(self, chunk_size):  # pragma: no cover - never reached
+                yield b'<html>not found</html>'
+
+        def fake_get(url, **kwargs):
+            self._record(url, **kwargs)
+            return _NotFound()
+
+        self.fake_session.get.side_effect = fake_get
+        with (
+            patch('src.papyrus_scripts.download.assert_sha256sum', return_value=True),
+            self.assertRaises(OSError),
+        ):
+            self._run()
+        self.assertEqual(len(self.calls), download._RETRIES)
+        self.assertFalse((self.version_root / 'proteins.tsv.xz').exists())
 
 
 class TestDownloadPapyrusFailureDuringDownloadCleansUpConverter(unittest.TestCase):
@@ -2272,6 +2538,21 @@ class TestDownloadPapyrusFailureDuringDownloadCleansUpConverter(unittest.TestCas
 
     def test_exception_propagates_after_signalling_the_converter_to_stop(self):
         with self.assertRaises(ConnectionError):
+            download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
+        task_queue = self._queues_created[0]
+        self.assertIs(task_queue.items[-1], download._CONVERSION_DONE)
+
+    def test_ctrl_c_mid_download_stops_the_converter_too(self):
+        # KeyboardInterrupt is not an Exception, so cleanup must handle it too.
+        original = self.mocks['new_session'].return_value.get.side_effect
+
+        def interrupt(url, **kwargs):
+            if url == 'u:proteins':
+                raise KeyboardInterrupt
+            return original(url, **kwargs)
+
+        self.mocks['new_session'].return_value.get.side_effect = interrupt
+        with self.assertRaises(KeyboardInterrupt):
             download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
         task_queue = self._queues_created[0]
         self.assertIs(task_queue.items[-1], download._CONVERSION_DONE)
@@ -2546,6 +2827,200 @@ class TestDownloadPapyrusProgressResetMessage(unittest.TestCase):
         # again (then climbs back up from the post-reset CHUNK), not a
         # count that kept accumulating from before the restart.
         self.assertTrue(any('(0/10 rows)' in d for d in descriptions), descriptions)
+
+
+class TestUsableCpuCount(unittest.TestCase):
+    """CPUs this process may run on."""
+
+    def test_is_at_least_one(self):
+        self.assertGreaterEqual(_REAL_USABLE_CPU_COUNT(), 1)
+
+    def test_prefers_scheduler_affinity_over_the_machine_count(self):
+        # e.g. containers or taskset restrict the usable CPUs
+        with (
+            patch('src.papyrus_scripts.download.os.sched_getaffinity',
+                  create=True, return_value={3}),
+            patch('src.papyrus_scripts.download.os.cpu_count', return_value=64),
+        ):
+            self.assertEqual(_REAL_USABLE_CPU_COUNT(), 1)
+
+    def test_falls_back_to_cpu_count_where_affinity_is_unavailable(self):
+        # sched_getaffinity is Linux-only
+        with (
+            patch('src.papyrus_scripts.download.os.sched_getaffinity',
+                  create=True, side_effect=AttributeError),
+            patch('src.papyrus_scripts.download.os.cpu_count', return_value=8),
+        ):
+            self.assertEqual(_REAL_USABLE_CPU_COUNT(), 8)
+
+    def test_never_returns_zero_or_none(self):
+        with (
+            patch('src.papyrus_scripts.download.os.sched_getaffinity',
+                  create=True, side_effect=OSError),
+            patch('src.papyrus_scripts.download.os.cpu_count', return_value=None),
+        ):
+            self.assertEqual(_REAL_USABLE_CPU_COUNT(), 1)
+
+
+class TestConverterStartup(unittest.TestCase):
+    """A converter process needs more than one CPU."""
+
+    def test_second_core_starts_the_process(self):
+        with (
+            patch('src.papyrus_scripts.download.usable_cpu_count', return_value=4),
+            patch('src.papyrus_scripts.download.mp.Queue', side_effect=lambda *a, **k: _FakeQueue()),
+            patch('src.papyrus_scripts.download.mp.Process', side_effect=_FakeProcess) as proc,
+        ):
+            process, task_queue, error_queue, progress_queue = download._start_converter(progress=False)
+        self.assertIsNotNone(process)
+        proc.assert_called_once()
+        for q in (task_queue, error_queue, progress_queue):
+            self.assertIsNotNone(q)
+
+    def test_single_core_starts_no_process(self):
+        def fail_if_called(*args, **kwargs):
+            raise AssertionError('no process may be started on a single core')
+
+        with (
+            patch('src.papyrus_scripts.download.usable_cpu_count', return_value=1),
+            patch('src.papyrus_scripts.download.mp.Process', side_effect=fail_if_called),
+            patch('src.papyrus_scripts.download.mp.Queue', side_effect=fail_if_called),
+        ):
+            process, task_queue, error_queue, progress_queue = download._start_converter(progress=False)
+        self.assertIsNone(process)
+        self.assertIsNone(task_queue)
+        self.assertIsNone(error_queue)
+        # An in-process queue stands in
+        self.assertIsInstance(progress_queue, queue.Queue)
+        progress_queue.put('x')
+        self.assertEqual(progress_queue.get_nowait(), 'x')
+
+    def test_unstartable_process_falls_back_instead_of_failing(self):
+        # Convert inline rather than fail the download
+        for failure in (OSError('no /dev/shm'), PermissionError, RuntimeError, ImportError):
+            with self.subTest(failure=failure):
+                with (
+                    patch('src.papyrus_scripts.download.usable_cpu_count', return_value=8),
+                    patch('src.papyrus_scripts.download.mp.Queue',
+                          side_effect=lambda *a, **k: _FakeQueue()),
+                    patch('src.papyrus_scripts.download.mp.Process', side_effect=failure),
+                ):
+                    process, task_queue, _error_queue, progress_queue = (
+                        download._start_converter(progress=False))
+                self.assertIsNone(process)
+                self.assertIsNone(task_queue)
+                self.assertIsInstance(progress_queue, queue.Queue)
+
+
+class TestSingleCoreConvertsInline(unittest.TestCase):
+    """With one core, files are converted inline."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self._old_pystow_home = os.environ.get('PYSTOW_HOME')
+        self.addCleanup(self._restore_pystow_home)
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, 'w') as zh:
+            zh.writestr('data_types.json', '{}')
+            zh.writestr('data_size.json', '{"papyrus_proteins": 2}')
+        zip_bytes = zip_buf.getvalue()
+        # Real LZMA-compressed TSV: this conversion is not mocked.
+        self.proteins_xz = lzma.compress(
+            b'target_id\tUniProtID\tLength\nP1_WT\tP1_HUMAN\t100\nP2_WT\tP2_HUMAN\t\n')
+
+        self.content_by_url = {
+            'https://example.org/requirements': zip_bytes,
+            'https://example.org/proteins': self.proteins_xz,
+        }
+        self.files = {
+            '2022.04.2': {
+                'requirements': {'name': '2022.04.2_additional_files.zip',
+                                 'url': 'https://example.org/requirements',
+                                 'size': len(zip_bytes), 'sha256': 'x'},
+                'proteins': {'name': '2022.04.2_combined_set_protein_targets.tsv.xz',
+                             'url': 'https://example.org/proteins',
+                             'size': len(self.proteins_xz), 'sha256': 'x'},
+            },
+        }
+        fake_session = MagicMock()
+        fake_session.get.side_effect = lambda url, **kw: _FakeResponse(self.content_by_url[url])
+
+        def no_process(*args, **kwargs):
+            raise AssertionError('no converter process may be started on a single core')
+
+        patches = [
+            patch('src.papyrus_scripts.download.get_papyrus_links', return_value=self.files),
+            patch('src.papyrus_scripts.download.new_session', return_value=fake_session),
+            patch('src.papyrus_scripts.download.assert_sha256sum', return_value=True),
+            # Avoid the low-disk-space prompt
+            patch('src.papyrus_scripts.download.enough_disk_space', return_value=True),
+            patch('src.papyrus_scripts.download.usable_cpu_count', return_value=1),
+            patch('src.papyrus_scripts.download.mp.Process', side_effect=no_process),
+            patch('src.papyrus_scripts.download.mp.Queue', side_effect=no_process),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+        self.root = Path(self._tmpdir.name) / 'papyrus' / '2022.04.2'
+
+    def _restore_pystow_home(self):
+        if self._old_pystow_home is None:
+            os.environ.pop('PYSTOW_HOME', None)
+        else:
+            os.environ['PYSTOW_HOME'] = self._old_pystow_home
+
+    def test_file_is_really_converted_and_the_xz_original_removed(self):
+        download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
+
+        parquet = self.root / '2022.04.2_combined_set_protein_targets.tsv.parquet'
+        self.assertTrue(parquet.is_file(), sorted(p.name for p in self.root.iterdir()))
+        self.assertFalse((self.root / '2022.04.2_combined_set_protein_targets.tsv.xz').exists())
+        frame = pl.read_parquet(parquet)
+        self.assertEqual(frame.height, 2)
+        self.assertEqual(frame['target_id'].to_list(), ['P1_WT', 'P2_WT'])
+
+    def test_version_is_registered_as_downloaded(self):
+        # The inline path must still register the version in versions.json
+        download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
+        registry = Path(self._tmpdir.name) / 'papyrus' / 'versions.json'
+        self.assertTrue(registry.is_file())
+        self.assertIn('2022.04.2', registry.read_text())
+
+    def test_keep_xz_still_skips_conversion_entirely(self):
+        download.download_papyrus(
+            outdir=self._tmpdir.name, version='2022.04.2', progress=False, keep_xz=True)
+        self.assertTrue((self.root / '2022.04.2_combined_set_protein_targets.tsv.xz').is_file())
+        self.assertFalse(
+            (self.root / '2022.04.2_combined_set_protein_targets.tsv.parquet').exists())
+
+    def test_progress_bars_are_drawn_and_closed(self):
+        with patch('src.papyrus_scripts.download.tqdm') as fake_tqdm:
+            download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=True)
+        # The download and conversion bars are both closed.
+        self.assertGreaterEqual(fake_tqdm.call_count, 2)
+        for call in fake_tqdm.return_value.close.call_args_list:
+            self.assertIsNotNone(call)
+        fake_tqdm.return_value.close.assert_called()
+        # The conversion bar shows the current file.
+        descriptions = [
+            c.args[0] for c in fake_tqdm.return_value.set_description.call_args_list if c.args
+        ]
+        self.assertTrue(any('Converting proteins' in d for d in descriptions), descriptions)
+
+    def test_a_failing_conversion_raises_the_same_error_as_the_process_would(self):
+        def boom(*args, **kwargs):
+            raise ValueError('could not convert string to float: ""')
+
+        with (
+            patch('src.papyrus_scripts.download.convert_xz_to_parquet', side_effect=boom),
+            self.assertRaisesRegex(RuntimeError, 'Parquet conversion failed: ValueError'),
+        ):
+            download.download_papyrus(outdir=self._tmpdir.name, version='2022.04.2', progress=False)
+        # The original .xz is kept, so a retry resumes from it.
+        self.assertTrue((self.root / '2022.04.2_combined_set_protein_targets.tsv.xz').is_file())
 
 
 if __name__ == '__main__':

@@ -1,0 +1,158 @@
+name: Papyrus releases
+
+# Weekly: open a pull request measuring test slices of new Papyrus files on db-links.
+# Needs Actions allowed to create pull requests and a PAPYRUS_RELEASES_TOKEN secret.
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"  # Mondays, 04:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: papyrus-releases
+  cancel-in-progress: false
+
+env:
+  # Target branch of the pull request
+  BASE_BRANCH: dev
+  DB_LINKS: https://raw.githubusercontent.com/OlivierBeq/Papyrus-scripts/db-links
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Compare the published links with the bundled ones
+        id: links
+        run: |
+          curl -fsSL --retry 3 "$DB_LINKS/links.json" -o "$RUNNER_TEMP/links.json"
+          curl -fsSL --retry 3 "$DB_LINKS/aliases.json" -o "$RUNNER_TEMP/aliases.json"
+          python - <<'EOF'
+          import json
+          import os
+
+          def load(path):
+              with open(path, encoding='utf-8') as fh:
+                  return json.load(fh)
+
+          def files(links):
+              found = {}
+              for version, ftypes in links.items():
+                  for ftype, data in ftypes.items():
+                      if ftype.startswith('__'):
+                          continue
+                      for entry in data if isinstance(data, list) else [data]:
+                          found.setdefault(entry['sha256'], (entry['name'], version))
+              return found
+
+          bundled = files(load('src/papyrus_scripts/utils/links.json'))
+          published = files(load(os.path.join(os.environ['RUNNER_TEMP'], 'links.json')))
+          load(os.path.join(os.environ['RUNNER_TEMP'], 'aliases.json'))  # fails here if it is not JSON
+          new = sorted(set(published) - set(bundled))
+          for sha in new:
+              print(f'New: {published[sha][0]} ({published[sha][1]}, {sha})')
+          print(f'{len(new)} new file(s)')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as fh:
+              fh.write(f'new_files={len(new)}\n')
+              fh.write(f'changed={"true" if new else "false"}\n')
+          EOF
+
+      - name: Take the published links
+        if: steps.links.outputs.changed == 'true'
+        run: |
+          cp "$RUNNER_TEMP/links.json" src/papyrus_scripts/utils/links.json
+          # New releases are only measured and tested once in aliases.json
+          cp "$RUNNER_TEMP/aliases.json" src/papyrus_scripts/utils/aliases.json
+
+      - if: steps.links.outputs.changed == 'true'
+        run: pip install -e ".[testing]"
+
+      - name: Measure the slices of the new files
+        id: measure
+        if: steps.links.outputs.changed == 'true'
+        run: |
+          set +e
+          python -m tests.papyrus_slices measure "$RUNNER_TEMP/measure" --missing-only --write 2>&1 \
+            | tee "$RUNNER_TEMP/measure.log"
+          echo "status=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Check that every file has a slice size
+        id: check
+        if: steps.links.outputs.changed == 'true'
+        run: |
+          set +e
+          python -m pytest tests/test_papyrus_slices.py -q -p no:cacheprovider 2>&1 | tee "$RUNNER_TEMP/check.log"
+          echo "status=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Write the pull request body
+        if: steps.links.outputs.changed == 'true'
+        env:
+          NEW_FILES: ${{ steps.links.outputs.new_files }}
+          MEASURE_STATUS: ${{ steps.measure.outputs.status }}
+          CHECK_STATUS: ${{ steps.check.outputs.status }}
+        run: |
+          {
+            echo "The published links.json has $NEW_FILES file(s) the bundled copy lacks."
+            echo "This updates \`src/papyrus_scripts/utils/links.json\` and \`aliases.json\` from the"
+            echo "\`db-links\` branch and measures the test slices of the new files into"
+            echo "\`tests/data/slice_bytes.json\`, with"
+            echo
+            echo '```'
+            echo 'python -m tests.papyrus_slices measure --missing-only --write'
+            echo '```'
+            echo
+            if [ "$MEASURE_STATUS" != "0" ]; then
+              echo "**The measurement failed or reported problems (exit $MEASURE_STATUS): review before merging.**"
+              echo
+            fi
+            if [ "$CHECK_STATUS" != "0" ]; then
+              echo "**tests/test_papyrus_slices.py fails (exit $CHECK_STATUS): some files still have no size.**"
+              echo
+            fi
+            if grep -qE '^(SHORT|PROBLEM):' "$RUNNER_TEMP/measure.log"; then
+              echo "Needs the measured prefixes could not meet (SHORT), and problems (PROBLEM):"
+              echo
+              echo '```'
+              grep -E '^(SHORT|PROBLEM):' "$RUNNER_TEMP/measure.log"
+              echo '```'
+            else
+              echo "Every test finds its rows in the measured prefixes."
+            fi
+            echo
+            echo "<details><summary>Measurement log (end)</summary>"
+            echo
+            echo '```'
+            tail -n 80 "$RUNNER_TEMP/measure.log"
+            echo '```'
+            echo "</details>"
+          } > "$RUNNER_TEMP/pr-body.md"
+
+      - name: Open or update the pull request
+        if: steps.links.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.PAPYRUS_RELEASES_TOKEN || github.token }}
+          base: ${{ env.BASE_BRANCH }}
+          branch: papyrus-releases/update
+          delete-branch: true
+          title: "New Papyrus files: links.json and test slice sizes"
+          commit-message: "Update links.json and the test slice sizes for new Papyrus files"
+          body-path: ${{ runner.temp }}/pr-body.md
+          add-paths: |
+            src/papyrus_scripts/utils/links.json
+            src/papyrus_scripts/utils/aliases.json
+            tests/data/slice_bytes.json
+          draft: ${{ steps.measure.outputs.status != '0' || steps.check.outputs.status != '0' }}

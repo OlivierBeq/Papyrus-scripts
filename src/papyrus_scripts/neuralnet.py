@@ -3,11 +3,8 @@
 """Skorch-based neural network estimators for QSAR/PCM modelling.
 
 Training, validation, early stopping, learning-rate decay, checkpointing and
-device placement are delegated to skorch/PyTorch instead of being
-hand-implemented, and every estimator exposes the same ``fit``/``predict``/
-``predict_proba`` surface as an sklearn estimator (skorch's own
-``NeuralNetClassifier``/``NeuralNetRegressor`` already subclass sklearn's
-``ClassifierMixin``/``RegressorMixin``).
+device placement are delegated to skorch and PyTorch, and every estimator
+exposes the usual sklearn fit/predict/predict_proba surface.
 """
 
 from __future__ import annotations
@@ -86,19 +83,9 @@ class _MLP(nn.Module if HAS_TORCH else object):  # type: ignore[misc]
 class BaseNN:
     """Shared configuration for skorch-based QSAR/PCM neural network estimators.
 
-    Mixed into :class:`skorch.NeuralNetClassifier` / :class:`skorch.NeuralNetRegressor`
-    subclasses. Provides the output-folder bookkeeping, early stopping,
-    checkpointing (with automatic reload of the best weights), learning-rate
-    decay and reproducible seeding that were previously hand-rolled.
-
     Architecture is derived from https://doi.org/10.1186/s13321-017-0232-0
 
-    Concrete subclasses must implement :meth:`set_architecture`, which builds
-    the network once the input/output dimensionality is known and must be
-    called before :meth:`fit`. A validation set must be supplied via
-    :meth:`set_validation` before :meth:`fit` as well — mirroring the
-    previous requirement, but raising a clear error instead of failing deep
-    inside the training loop.
+    Call set_architecture and set_validation before fit.
     """
 
     def __init__(self, out: str | Path, epochs: int = 100, lr: float = 1e-3,
@@ -150,11 +137,8 @@ class BaseNN:
                 lr_lambda=lambda epoch: (1 - 1 / epochs) ** (epoch * 10),
             )),
         ]
-        # BaseNN is a mixin: only meaningful combined with a skorch NeuralNet
-        # subclass (see SingleTaskNNClassifier etc.), which supplies the
-        # rest of this __init__ signature and the fit/predict_proba/
-        # initialize members used below - invisible to mypy from here.
-        kwargs.setdefault('device', device if device is not None else _default_device())
+        # Mixin: the skorch NeuralNet subclass supplies the members used below
+        kwargs.setdefault('device', _default_device())  # allow overriding via device= kwarg
         super().__init__(  # type: ignore[call-arg]
             module=_MLP,
             optimizer=torch.optim.Adam,
@@ -167,10 +151,6 @@ class BaseNN:
             train_split=None,  # require an explicit validation set, see set_validation()
             **kwargs,
         )
-
-    # ------------------------------------------------------------------
-    # Architecture / data preparation
-    # ------------------------------------------------------------------
 
     def initialize_module(self) -> BaseNN:
         """Build the network now that :meth:`set_architecture` has recorded its shape."""
@@ -213,10 +193,6 @@ class BaseNN:
         """
         self._valid_X_raw = self._prep_X(X)
         self._valid_y_prepped = self._prep_y(y)
-
-    # ------------------------------------------------------------------
-    # sklearn-style estimator interface
-    # ------------------------------------------------------------------
 
     def _scale(self, X: np.ndarray) -> np.ndarray:
         """Apply the fitted scaler to already-prepped features, if scaling is enabled."""

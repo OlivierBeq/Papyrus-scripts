@@ -3,12 +3,14 @@
 """Download utilities of the Papyrus scripts."""
 
 import multiprocessing as mp
+import os
 import queue
 import shutil
 import textwrap
 import unicodedata
 import warnings
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -17,11 +19,14 @@ import requests
 from tqdm.auto import tqdm
 
 from .utils.IO import (
+    PBAR_NCOLS,
     PapyrusVersion,
     _set_root_folder,
     assert_sha256sum,
     convert_sd_to_parquet,
     convert_xz_to_parquet,
+    data_type_section_default,
+    data_type_section_dictionary,
     enough_disk_space,
     get_disk_space,
     get_papyrus_links,
@@ -37,10 +42,10 @@ from .utils.IO import (
 _CHUNKSIZE = 1_048_576  # 1 MB per streaming chunk
 _RETRIES = 3
 
-#: Maps a logical file-type key to the section of data_types.json holding
-#: its column dtypes, for file types whose dtypes are known ahead of time.
-#: Absent keys (e.g. 'proteins', 'proteins_prodec') convert with inferred
-#: dtypes instead.
+#: (connect, read) timeouts in seconds
+_TIMEOUT = (10, 30)
+
+#: Map of identifiers in .data_types.json
 _SCHEMA_KEY_BY_FTYPE = {
     'papyrus++':       'papyrus',
     '2D_papyrus':      'papyrus',
@@ -51,21 +56,30 @@ _SCHEMA_KEY_BY_FTYPE = {
     '3D_mordred':      'mordred_3D',
     '2D_fingerprint':  'ECFP6',
     '3D_fingerprint':  'E3FP',
+    'proteins':        'proteins',
     'proteins_unirep': 'unirep',
+    'proteins_prodec': 'prodec',
 }
 
-#: File types whose reader keeps empty-string cells distinct from nulls
-#: (reader.read_protein_set passes null_values=[] for this reason) - the
-#: Parquet conversion must apply the same null-value handling, since once a
-#: cell is written as a genuine Parquet null the empty-string/null
-#: distinction can no longer be recovered at read time.
+#: File types whose empty strings are not nulls
 _NULL_VALUES_BY_FTYPE: dict[str, list] = {'proteins': []}
 
-#: Maps a logical file-type key to the data_size.json key holding its
-#: (naive, physical-line) row count - used only to give the per-file
-#: conversion progress bar an approximate total to show; a missing key
-#: (e.g. this Papyrus release predates that entry) just means no total is
-#: shown, falling back to an open-ended running count.
+#: Extra columns to dictionary-encode per file type
+_EXTRA_DICTIONARY_BY_FTYPE: dict[str, list[str]] = {
+    ftype: ['CID', 'SMILES', 'connectivity', 'InChIKey', 'InChI', 'InChI_AuxInfo']
+    for ftype in ('2D_papyrus', '3D_papyrus')
+}
+
+
+def _dictionary_columns(ftype: str, schema_key: str | None) -> list[str] | None:
+    """Return the columns to dictionary-encode for *ftype*, or None."""
+    shared = data_type_section_dictionary(schema_key) if schema_key else None
+    extra = _EXTRA_DICTIONARY_BY_FTYPE.get(ftype)
+    if not shared:
+        return list(extra) if extra else None
+    return shared + [c for c in extra if c not in shared] if extra else shared
+
+#: Map of row-count keys in data_size.json
 _SIZE_KEY_BY_FTYPE = {
     'papyrus++':       'papyrus_++',
     '2D_papyrus':      'papyrus_2D',
@@ -83,50 +97,30 @@ _SIZE_KEY_BY_FTYPE = {
     '3D_structures':   'structures_3D',
 }
 
-#: data_size.json omits 'prodec' on every 2022.11.x release (.1-.4), even
-#: though the file itself is published. All four share one sha256; row
-#: count independently verified via ``xz -dc <file> | wc -l``.
+#: Row counts missing from data_size.json, by sha256
 _ROW_COUNT_OVERRIDE_BY_SHA256: dict[str, int] = {
     '3211a62f18ccb7ccc13f885374c1462efeb83ab0e98ed62d2645723f7dc9f1a1': 7505,
 }
 
 
 def _size_for_ftype(sizes: dict, ftype: str, sha256: str | None = None) -> int | None:
-    """Look up *ftype*'s row count in a parsed data_size.json, or ``None`` if absent.
-
-    Releases up to 2022.11.4 key papyrus++ as ``"papyrus++"``; 2024.09.1+
-    use ``"papyrus_++"`` (``_SIZE_KEY_BY_FTYPE['papyrus++']``) - try both.
-
-    :param sha256: fallback key into :data:`_ROW_COUNT_OVERRIDE_BY_SHA256`.
-    """
+    """Return *ftype*'s row count from data_size.json, or None."""
     key = _SIZE_KEY_BY_FTYPE.get(ftype)
     if key in sizes:
         return sizes[key]
-    if ftype == 'papyrus++' and 'papyrus++' in sizes:
+    if ftype == 'papyrus++' and 'papyrus++' in sizes:  # key used up to 2022.11.4
         return sizes['papyrus++']
     if sha256 is not None and sha256 in _ROW_COUNT_OVERRIDE_BY_SHA256:
         return _ROW_COUNT_OVERRIDE_BY_SHA256[sha256]
     return None
 
 
-#: Fixed progress-bar width (characters) for the download and conversion
-#: bars, so none of them grows to fill an entire wide terminal.
-_PBAR_NCOLS = 100
-
-#: Fixed width (characters) for the boxed notice/disclaimer/error banners
-#: printed by download_papyrus - kept in the same spirit as _PBAR_NCOLS.
+#: Width of printed banners
 _BANNER_WIDTH = 78
 
 
 def _display_width(text: str) -> int:
-    """Approximate the terminal column width of *text*.
-
-    ``len()`` counts an emoji as a single character, but most terminals
-    render it two columns wide - padding banner rows with ``.ljust()``
-    directly therefore misaligns any row containing one relative to plain-
-    text rows. Unicode's East Asian Width property ('W'ide/'F'ullwidth)
-    reliably tags emoji this way too, without needing a wcwidth dependency.
-    """
+    """Approximate the terminal width of *text*."""
     return sum(2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1 for ch in text)
 
 
@@ -136,16 +130,7 @@ def _ljust_display(text: str, width: int) -> str:
 
 
 def _print_banner(emoji: str, title: str, *lines: str) -> None:
-    """Print a boxed, emoji-tagged banner for a user-facing notice/error.
-
-    :param emoji: single leading emoji tagging the banner's kind (info,
-        warning, error, ...)
-    :param title: short header line (assumed to already fit - unlike
-        *lines*, never dynamically long, so not wrapped)
-    :param lines: body lines, word-wrapped to fit the banner's fixed width
-        (e.g. a dynamically-built list of stale versions can otherwise run
-        arbitrarily long and overflow past the border)
-    """
+    """Print a boxed, emoji-tagged banner for a user-facing notice/error."""
     inner_width = _BANNER_WIDTH - 2
     text_width = _BANNER_WIDTH - 3  # inner_width, minus the leading space after '│'
     rule = '─' * inner_width
@@ -172,44 +157,28 @@ def _requirements_already_extracted(papyrus_version_root) -> bool:
 
 
 def _parquet_sibling(fpath: Path) -> Path | None:
-    """Return the ``.parquet`` sibling of a downloaded ``.tsv.xz``/``.sd.xz`` file.
-
-    None if *fpath* is not a convertible file - non-data files (zips, JSON,
-    text) are never converted.
-    """
+    """Return the .parquet sibling of an .xz file, or None if not convertible."""
     name = fpath.name.lower()
     if name.endswith('.tsv.xz') or name.endswith('.sd.xz'):
         return fpath.with_suffix('.parquet')
     return None
 
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
-
 def _resolve_versions(
     version: str | list[str],
     files: dict,
     all_revisions: bool = False,
 ) -> list[PapyrusVersion]:
-    """Normalise the *version* argument into a sorted, deduplicated list of :class:`PapyrusVersion` objects.
-
-    Accepts any combination of new-format canonical strings (``'2022.04.2'``),
-    new-format alias strings (``'2022.04'``), old-format strings (``'05.4'``),
-    ``'latest'``, and ``'all'``.
+    """Normalise *version* into a sorted, deduplicated list of PapyrusVersion objects.
 
     :param version: raw version argument passed by the caller
-    :param files: the links dictionary returned by :func:`get_papyrus_links`,
-        used to enumerate available versions
-    :param all_revisions: when True, ``'all'`` expands to every revision present
-        in *files*; a two-part alias string expands to all its revisions.
-        When False (default), ``'all'`` expands to only the latest revision of
-        each version alias, and a two-part alias resolves to its latest revision.
+    :param files: links dictionary returned by get_papyrus_links
+    :param all_revisions: expand to every revision, not just the latest
     :raises ValueError: if an unrecognised version string is supplied
     """
     _aliases = PapyrusVersion.aliases
 
-    # Derive the latest version from the local aliases table — no network call.
+    # Derive the latest version from the local aliases table - no network call.
     _latest_alias = _aliases['alias'].max()
     _latest_rev = _aliases[_aliases['alias'] == _latest_alias]['revision'].max()
     with warnings.catch_warnings():
@@ -316,9 +285,9 @@ def _file_path(papyrus_version_root: pystow.Module, ftype: str, fname: str) -> P
     """Return the absolute path where *fname* of type *ftype* should be stored.
 
     The mapping follows the original layout:
-    * bioactivity/protein/metadata files  → version root
-    * structure files                     → ``structures/`` sub-folder
-    * everything else (descriptors …)    → ``descriptors/`` sub-folder
+    * bioactivity/protein/metadata files  -> version root
+    * structure files                     -> ``structures/`` sub-folder
+    * everything else (descriptors ...)    -> ``descriptors/`` sub-folder
 
     :param papyrus_version_root: pystow module for the specific version
     :param ftype: logical file-type key (e.g. ``'2D_papyrus'``, ``'2D_mold2'``)
@@ -426,15 +395,7 @@ def _get_version_files(files: dict, pv: PapyrusVersion) -> dict:
     return entry
 
 
-#: Sentinel placed on the conversion queue to signal "no more files are
-#: coming, exit normally". A real task is always a dict, so plain ``None``
-#: can never be mistaken for it - and unlike a fresh ``object()``, ``None``
-#: survives a multiprocessing.Queue's pickle/unpickle round-trip as the
-#: exact same singleton, so `is` comparisons against it still work on the
-#: worker side of the process boundary (a distinct sentinel object does
-#: not: pickling it in put() and unpickling it in get() produces a new,
-#: unequal object each time, silently breaking an `is` check like this
-#: one's).
+#: End-of-queue sentinel
 _CONVERSION_DONE = None
 
 
@@ -450,61 +411,73 @@ _PROGRESS_CHUNK = 'chunk'
 _PROGRESS_DONE = 'done'
 
 
+def _run_conversion_task(
+        task: dict,
+        on_progress: Callable[[int], None] | None = None,
+        on_reset: Callable[[], None] | None = None,
+) -> None:
+    """Convert one file to Parquet, then delete the original."""
+    fpath: Path = task['fpath']
+    parquet_path: Path = task['parquet_path']
+    if fpath.name.lower().endswith('.sd.xz'):
+        convert_sd_to_parquet(fpath, parquet_path, on_progress=on_progress)
+    else:
+        convert_xz_to_parquet(
+            fpath, parquet_path,
+            separator='\t',
+            schema_overrides=task['schema_overrides'],
+            default_dtype=task['default_dtype'],
+            null_values=task['null_values'],
+            dictionary_columns=task['dictionary_columns'],
+            on_progress=on_progress,
+            on_reset=on_reset,
+        )
+    fpath.unlink()
+
+
+def usable_cpu_count() -> int:
+    """Return the number of CPUs this process may use."""
+    try:
+        return len(os.sched_getaffinity(0))  # Linux only
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def _start_converter(
+        progress: bool,
+        # Quoted: mp.Queue is a function
+) -> 'tuple[mp.Process | None, mp.Queue | None, mp.Queue | None, queue.Queue | mp.Queue]':
+    """Start the conversion process; the first three values are None to convert inline."""
+    if usable_cpu_count() > 1:
+        try:
+            task_queue: mp.Queue = mp.Queue(maxsize=1)
+            error_queue: mp.Queue = mp.Queue()
+            progress_queue: mp.Queue = mp.Queue()
+            process = mp.Process(
+                target=_convert_worker,
+                args=(task_queue, error_queue, progress_queue, progress),
+                daemon=True,
+            )
+            process.start()
+        except (OSError, ValueError, ImportError, RuntimeError):
+            pass  # convert inline rather than fail
+        else:
+            return process, task_queue, error_queue, progress_queue
+    return None, None, None, queue.Queue()
+
+
 def _convert_worker(
         task_queue: mp.Queue,
         error_queue: mp.Queue,
         progress_queue: mp.Queue,
         progress: bool,
 ) -> None:
-    """Consume Parquet-conversion tasks from *task_queue*, one at a time, until the sentinel is read.
-
-    Runs in its own process so CPU-bound Parquet conversion overlaps with
-    the main process' network downloads instead of blocking them - the main
-    process pushes one task per tabular file as soon as that file finishes
-    downloading, then a final :data:`_CONVERSION_DONE` sentinel once every
-    file has been handled, at which point this process exits normally.
-
-    Renders no progress bars itself - reports progress via *progress_queue*
-    instead (see the module-level ``_PROGRESS_*`` constants for the message
-    protocol), for the parent process to render. Two independent processes
-    each rendering their own position-pinned tqdm bars (this worker's
-    former approach, alongside the parent's own download-progress bar) was
-    tried and reverted: even with a lock shared between them (tqdm's
-    documented pattern for coexisting bars across processes, which does
-    prevent byte-level interleaving/garbling of a single write), each
-    process' cursor-movement math is still computed independently, with no
-    shared notion of the terminal's actual current state - so one
-    process's bar redraw can scroll the terminal in a way the other has no
-    way of knowing about, and stray blank lines accumulate over time. A
-    single process owning every bar (tqdm's well-supported case) doesn't
-    have this failure mode at all.
-
-    Each task is a ``dict`` of keyword arguments for
-    :func:`~papyrus_scripts.utils.IO.convert_xz_to_parquet` (``.tsv.xz``) or
-    :func:`~papyrus_scripts.utils.IO.convert_sd_to_parquet` (``.sd.xz``,
-    dispatched on ``fpath``'s suffix), plus the
-    ``.xz`` original's path (``'fpath'``) - deleted once its conversion
-    succeeds, matching the previous single-process behaviour. Any exception
-    aborts the current file - including ``KeyboardInterrupt``: hitting
-    Ctrl+C delivers ``SIGINT`` to every process in the group, so this one
-    receives it too, independently of the parent. ``convert_xz_to_parquet``
-    writes under a uniquely-named ``.converting`` temp file and only renames
-    it to the final name on success; a half-written one left behind by this
-    failure is cleaned up by that same function's own next attempt (not
-    here), before this process reports the failure back to the parent via
-    *error_queue* and exits - it does not keep processing further tasks
-    after a failure.
+    """Convert queued files in a separate process until the sentinel is read.
 
     :param task_queue: FIFO of conversion tasks, fed by the parent process
-    :param error_queue: used to report back a single value once this
-        process is about to exit: ``None`` for a clean run, or a short
-        string describing the exception that aborted it
-    :param progress_queue: conversion-progress messages for the parent to
-        render (see the ``_PROGRESS_*`` message protocol above); unused
-        when *progress* is False
-    :param progress: whether to report progress at all - when False, no
-        messages are put on *progress_queue*, avoiding the per-chunk
-        IPC/pickling cost of reporting progress nobody will render
+    :param error_queue: receives None, or the error message
+    :param progress_queue: conversion-progress messages
+    :param progress: whether to report progress
     """
     try:
         while True:
@@ -512,47 +485,30 @@ def _convert_worker(
             if task is _CONVERSION_DONE:
                 error_queue.put(None)
                 return
-            fpath: Path = task['fpath']
-            parquet_path: Path = task['parquet_path']
             if progress:
                 progress_queue.put((_PROGRESS_START, task['desc'], task['total_rows']))
             try:
-                on_progress = (
-                    (lambda n: progress_queue.put((_PROGRESS_CHUNK, n)))
-                    if progress else None
+                _run_conversion_task(
+                    task,
+                    on_progress=(
+                        (lambda n: progress_queue.put((_PROGRESS_CHUNK, n)))
+                        if progress else None
+                    ),
+                    on_reset=(
+                        (lambda: progress_queue.put((_PROGRESS_RESET,)))
+                        if progress else None
+                    ),
                 )
-                if fpath.name.lower().endswith('.sd.xz'):
-                    convert_sd_to_parquet(fpath, parquet_path, on_progress=on_progress)
-                else:
-                    convert_xz_to_parquet(
-                        fpath, parquet_path,
-                        separator='\t',
-                        schema_overrides=task['schema_overrides'],
-                        null_values=task['null_values'],
-                        on_progress=on_progress,
-                        on_reset=(
-                            (lambda: progress_queue.put((_PROGRESS_RESET,)))
-                            if progress else None
-                        ),
-                    )
-                fpath.unlink()
             except BaseException as exc:
                 error_queue.put(f'{type(exc).__name__}: {exc}')
                 return
             if progress:
                 progress_queue.put((_PROGRESS_DONE,))
     except BaseException:
-        # Make sure a crash/interrupt before even reaching the per-task
-        # try/except above (e.g. task_queue.get() itself interrupted) still
-        # reports something, rather than leaving the parent blocked forever
-        # on error_queue.get().
+        # Always report, or the parent blocks on error_queue.get()
         error_queue.put('worker exited unexpectedly')
         raise
 
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
 
 def download_papyrus(outdir: str | Path | None = None,
                      version: str | list[str] = 'latest',
@@ -626,9 +582,7 @@ def download_papyrus(outdir: str | Path | None = None,
         version_files = _get_version_files(files, pv)
         papyrus_version_root = pystow.module('papyrus', pv.pystow_path_key)
 
-        # ------------------------------------------------------------------
         # Build the set of logical file-type keys to download
-        # ------------------------------------------------------------------
         downloads: set = {'readme', 'requirements', 'proteins'}
 
         if nostereo:
@@ -681,9 +635,7 @@ def download_papyrus(outdir: str | Path | None = None,
         if 'requirements' in downloads and _requirements_already_extracted(papyrus_version_root):
             downloads.discard('requirements')
 
-        # ------------------------------------------------------------------
         # Check available disk space
-        # ------------------------------------------------------------------
         total = _total_size(downloads, version_files)
 
         if progress:
@@ -713,13 +665,7 @@ def download_papyrus(outdir: str | Path | None = None,
                 print('Download was aborted.')
                 return
 
-        # ------------------------------------------------------------------
-        # Download (each tabular file is converted to Parquet immediately
-        # after it finishes downloading, rather than only once every file
-        # has been downloaded - 'requirements' (the zip holding
-        # data_types.json) is processed first so the schema it provides is
-        # already on disk by the time the first tabular file needs it.
-        # ------------------------------------------------------------------
+        # 'requirements' goes first: it carries the schema the others need.
         ordered_ftypes = sorted(downloads, key=lambda ft: ft not in ('readme', 'requirements'))
 
         if progress:
@@ -728,7 +674,7 @@ def download_papyrus(outdir: str | Path | None = None,
                 desc=f'Downloading version {pv.version}',
                 unit='B',
                 unit_scale=True,
-                ncols=notebook_safe_ncols(_PBAR_NCOLS),
+                ncols=notebook_safe_ncols(PBAR_NCOLS),
                 position=0,
             )
 
@@ -736,31 +682,12 @@ def download_papyrus(outdir: str | Path | None = None,
         sizes: dict = {}
         metadata_loaded = False
 
-        # Parquet conversion runs in its own process, fed one task per
-        # tabular file via a bounded FIFO queue (maxsize=1: the main
-        # process may get at most one file ahead of the converter, instead
-        # of piling up every .xz original on disk before any of them is
-        # converted) - so downloading file N+1 overlaps with converting
-        # file N rather than the two happening strictly one after another.
-        # The worker itself renders no progress bars - it reports progress
-        # via progress_queue instead (see _convert_worker's docstring), and
-        # both bars below are rendered by this (parent) process only - one
-        # process owning every bar it displays is tqdm's well-supported
-        # case for simultaneous position-pinned bars (see
-        # _convert_worker's docstring for the multi-*process* rendering
-        # that was tried and reverted; that failure mode doesn't apply
-        # here). converting_pbar (position=1) is created up front and kept
-        # live for the whole download+conversion overlap, right below the
-        # download bar (position=0), instead of staying hidden until
-        # downloading finishes.
-        # noqa: B023 below - these and the nested functions referencing them
-        # are (re)created fresh every 'pv' iteration and only ever called
-        # synchronously within that same iteration, never stored for later,
-        # so the values seen are always current, not a stale closure.
+        # Conversion runs in a separate process, or inline
+        # noqa: B023 below: closures are only called within this iteration
         converter_process: mp.Process | None = None
         task_queue: mp.Queue | None = None
         error_queue: mp.Queue | None = None
-        progress_queue: mp.Queue | None = None
+        progress_queue: queue.Queue | mp.Queue | None = None
         converting_pbar: tqdm | None = None
         current_desc = ''
         current_rows = 0
@@ -803,9 +730,7 @@ def download_papyrus(outdir: str | Path | None = None,
                     current_rows = 0
                 elif kind == _PROGRESS_CHUNK:
                     current_rows += message[1]
-                # Defensive only: progress_queue only ever receives messages
-                # when progress is True, which is also when converting_pbar
-                # is created - the two are never out of sync in practice.
+                # Defensive: messages are only queued when progress is True
                 if converting_pbar is None:  # pragma: no cover  # noqa: B023
                     continue
                 if kind == _PROGRESS_CHUNK:
@@ -853,6 +778,34 @@ def download_papyrus(outdir: str | Path | None = None,
                     converting_pbar.update(shortfall)  # noqa: B023
             converting_pbar.close()  # noqa: B023
 
+        def _convert_inline(task) -> None:
+            """Convert one file in this process."""
+            if task is _CONVERSION_DONE:
+                return
+            if progress_queue is None:  # noqa: B023
+                raise RuntimeError('progress_queue not created')
+
+            def _report(message) -> None:
+                # Nothing else drains the queue meanwhile
+                progress_queue.put(message)  # noqa: B023
+                _drain_progress_queue()  # noqa: B023
+
+            if progress:  # noqa: B023
+                _report((_PROGRESS_START, task['desc'], task['total_rows']))
+            try:
+                _run_conversion_task(
+                    task,
+                    on_progress=(lambda n: _report((_PROGRESS_CHUNK, n))) if progress else None,  # noqa: B023
+                    on_reset=(lambda: _report((_PROGRESS_RESET,))) if progress else None,  # noqa: B023
+                )
+            except Exception as exc:
+                # Same message as the converter process
+                raise RuntimeError(
+                    f'Parquet conversion failed: {type(exc).__name__}: {exc}',
+                ) from exc
+            if progress:  # noqa: B023
+                _report((_PROGRESS_DONE,))
+
         def _enqueue(item) -> None:
             """Put *item* on task_queue, staying responsive while backpressured.
 
@@ -866,7 +819,12 @@ def download_papyrus(outdir: str | Path | None = None,
 
             A dead converter never drains task_queue again, so liveness is
             checked on every timeout instead of retrying forever.
+
+            Converts inline without a converter process.
             """
+            if converter_process is None:  # noqa: B023
+                _convert_inline(item)  # noqa: B023
+                return
             if task_queue is None:  # noqa: B023
                 raise RuntimeError('task_queue not created')
             while True:
@@ -896,23 +854,15 @@ def download_papyrus(outdir: str | Path | None = None,
                     if parquet_path is not None and not parquet_path.is_file():
                         to_convert_ftypes.append((ftype, entry['sha256']))
 
-            task_queue = mp.Queue(maxsize=1)
-            error_queue = mp.Queue()
-            progress_queue = mp.Queue()
             if progress:
                 converting_pbar = tqdm(
                     # Unknown total until sizes is loaded, unless nothing to convert.
                     total=(0 if not to_convert_ftypes else None),
                     desc='Converting files', unit=' row', unit_scale=True,
-                    ncols=notebook_safe_ncols(_PBAR_NCOLS), position=1,
+                    ncols=notebook_safe_ncols(PBAR_NCOLS), position=1,
                 )
                 widen_indeterminate_notebook_bar(converting_pbar)
-            converter_process = mp.Process(
-                target=_convert_worker,
-                args=(task_queue, error_queue, progress_queue, progress),
-                daemon=True,
-            )
-            converter_process.start()
+            converter_process, task_queue, error_queue, progress_queue = _start_converter(progress)
 
         try:
             for ftype in ordered_ftypes:
@@ -923,11 +873,9 @@ def download_papyrus(outdir: str | Path | None = None,
                     dhash = entry['sha256']
                     fpath = _file_path(papyrus_version_root, ftype, dname)
 
-                    # Skip entirely if already converted to Parquet by a
-                    # previous call (the .xz original was deliberately
-                    # deleted in that case).
+                    # Skip if already converted to Parquet, unless the .xz is wanted too.
                     parquet_path = _parquet_sibling(fpath)
-                    if parquet_path is not None and parquet_path.is_file():
+                    if not keep_xz and parquet_path is not None and parquet_path.is_file():
                         if progress:
                             pbar.update(dsize)
                         continue
@@ -941,16 +889,38 @@ def download_papyrus(outdir: str | Path | None = None,
                         success = False
                         remaining = _RETRIES
                         last_error: Exception | None = None
+                        # Bytes already on disk, to resume from
+                        resume = fpath.stat().st_size if fpath.is_file() else 0
+                        # Bytes of this file counted in pbar
+                        counted = 0
                         while not success and remaining > 0:
+                            # Not resumable: a range past the end gives a 416
+                            if resume >= dsize:
+                                fpath.unlink(missing_ok=True)
+                                resume = 0
+                            if resume == 0 and counted:
+                                # Starting over: uncount discarded bytes
+                                if progress:
+                                    pbar.update(-counted)
+                                counted = 0
                             try:
                                 res = session.get(
                                     durl,
                                     stream=True,
                                     verify=True,
+                                    timeout=_TIMEOUT,
+                                    headers={'Range': f'bytes={resume}-'} if resume else {},
                                 )
-                                with open(fpath, 'wb') as fh:
+                                res.raise_for_status()
+                                # A 200 means the range was ignored: start over
+                                resuming = resume > 0 and res.status_code == 206
+                                if progress:
+                                    pbar.update((resume if resuming else 0) - counted)
+                                counted = resume if resuming else 0
+                                with open(fpath, 'ab' if resuming else 'wb') as fh:
                                     for chunk in res.iter_content(chunk_size=_CHUNKSIZE):
                                         fh.write(chunk)
+                                        counted += len(chunk)
                                         if progress:
                                             pbar.update(len(chunk))
                                         if progress_queue is not None:
@@ -958,30 +928,43 @@ def download_papyrus(outdir: str | Path | None = None,
                                 success = assert_sha256sum(fpath, dhash)
                                 last_error = None
                             except requests.exceptions.RequestException as err:
-                                # Chunk failed mid-stream - retry like a hash mismatch.
+                                # Timed out, stalled or failed mid-stream.
                                 success = False
                                 last_error = err
 
                             if not success:
                                 remaining -= 1
-                                # Never leave a truncated file behind.
-                                fpath.unlink(missing_ok=True)
+                                status = getattr(
+                                    getattr(last_error, 'response', None), 'status_code', None,
+                                )
+                                if last_error is None:
+                                    # Complete but wrong: nothing worth resuming
+                                    reason = f'SHA256 mismatch for {dname}. '
+                                    keep_partial = False
+                                elif status == 416:
+                                    reason = f'Resume range rejected for {dname}. '
+                                    keep_partial = False
+                                else:
+                                    reason = f'Connection error downloading {dname}: {last_error}. '
+                                    keep_partial = True
+                                if keep_partial:
+                                    # Whatever arrived is a valid prefix
+                                    resume = fpath.stat().st_size if fpath.is_file() else 0
+                                else:
+                                    fpath.unlink(missing_ok=True)
+                                    resume = 0
                                 if progress:
-                                    if last_error is not None:
-                                        reason = f'Connection error downloading {dname}: {last_error}. '
+                                    if remaining <= 0:
+                                        nxt = f'All {_RETRIES} attempts failed.'
+                                    elif 0 < resume < dsize:
+                                        nxt = (f'Resuming from {resume / 1e6:,.0f} MB '
+                                               f'({remaining} left).')
                                     else:
-                                        reason = f'SHA256 mismatch for {dname}. '
-                                    msg = (
-                                            reason
-                                            + (f'Retrying ({remaining} left).'
-                                               if remaining > 0
-                                               else f'All {_RETRIES} attempts failed.')
-                                    )
-                                    pbar.write(msg)
+                                        nxt = f'Retrying ({remaining} left).'
+                                    pbar.write(reason + nxt)
 
                         if not success:
-                            # pbar is intentionally left open here (not
-                            # closed) - see the except handler below for why.
+                            # pbar is left open on purpose, see the except handler below
                             raise OSError(f'Download failed for {dname}') from last_error
 
                     # Extract ZIP archives in-place
@@ -993,17 +976,15 @@ def download_papyrus(outdir: str | Path | None = None,
                         fpath.unlink()
                         continue
 
-                    # Queue this tabular file for conversion right away
-                    # rather than waiting for every other file to finish
-                    # downloading first.
+                    # Queue this file for conversion right away
                     if not keep_xz and parquet_path is not None:
                         if not metadata_loaded:
-                            dtype_file = papyrus_version_root.join(name='data_types.json')
-                            if dtype_file.is_file():
-                                schemas = load_data_type_schemas(papyrus_version_root)
+                            # data_types.json is already extracted
+                            schemas = load_data_type_schemas(papyrus_version_root, version=pv)
+                            size_file = papyrus_version_root.join(name='data_size.json')
+                            if size_file.is_file():
                                 # data_size.json is always written as a JSON object.
-                                sizes = cast(dict, read_jsonfile(papyrus_version_root.join(name='data_size.json')))
-                                metadata_loaded = True
+                                sizes = cast(dict, read_jsonfile(size_file))
                                 # Sum per-ftype row counts into the real total,
                                 # unless any is unknown (avoid understating it).
                                 if progress and converting_pbar is not None and to_convert_ftypes:
@@ -1014,50 +995,36 @@ def download_papyrus(outdir: str | Path | None = None,
                                     if all(n is not None for n in per_file_rows):
                                         # reset() syncs the widget's max too, unlike plain `.total =`.
                                         converting_pbar.reset(total=sum(per_file_rows))
-                        if task_queue is None:
-                            raise RuntimeError('task_queue not created')
+                            metadata_loaded = True
+                        schema_key = _SCHEMA_KEY_BY_FTYPE.get(ftype)
                         _enqueue({
                             'fpath': fpath,
                             'parquet_path': parquet_path,
-                            'schema_overrides': schemas.get(_SCHEMA_KEY_BY_FTYPE.get(ftype)),
+                            'schema_overrides': schemas.get(schema_key),
+                            # Dtype of columns absent from the schema
+                            'default_dtype': data_type_section_default(schema_key)
+                                             if schema_key else None,
                             'null_values': _NULL_VALUES_BY_FTYPE.get(ftype),
+                            'dictionary_columns': _dictionary_columns(ftype, schema_key),
                             'total_rows': _size_for_ftype(sizes, ftype, dhash),
-                            # ftype (e.g. 'papyrus++', '2D_mold2') rather
-                            # than fpath.name: the real filenames (e.g.
-                            # '05.6++_combined_set_without_stereochemistry
-                            # .tsv') are long enough to overflow the fixed
-                            # bar width (_PBAR_NCOLS) on their own, before
-                            # the bar itself even starts.
+                            # ftype, as filenames overflow the bar width
                             'desc': f'Converting {ftype}',
                         })
         except BaseException:
-            # Downloading failed (or was interrupted) - still let the
-            # converter process drain and exit cleanly instead of leaving
-            # it running in the background, but propagate the original
-            # failure rather than whatever it reports back, if anything.
-            # pbar.close() must come *after* converting_pbar has finished
-            # and closed, not before: tqdm's close() (with leave=True, our
-            # default) writes an explicit, uncoordinated newline of its own
-            # once the bar's own final state is drawn - a real newline that
-            # a still-active position=1 bar has no way to account for in
-            # its own cursor math, permanently shifting it one row off for
-            # every redraw from that point on. Closing bottom-up (highest
-            # position first) avoids this entirely.
+            # Stop the converter and close bars bottom-up (for tqdm), then re-raise
             if converter_process is not None:
                 if task_queue is None:
                     raise RuntimeError('task_queue not created') from None
                 _enqueue(_CONVERSION_DONE)
                 _wait_for_converter()
-                _close_converting_pbar(success=False)
+            # Also closes the bar of an inline conversion
+            _close_converting_pbar(success=False)
             if progress:
                 pbar.close()
             raise
 
         if converter_process is not None:
-            # Signal "no more files are coming" and wait for every already
-            # -queued conversion to finish before this version is marked
-            # as downloaded. Still before pbar.close() - see the except
-            # handler's comment above for why.
+            # Wait for pending conversions
             if task_queue is None:
                 raise RuntimeError('task_queue not created')
             if error_queue is None:
@@ -1070,6 +1037,9 @@ def download_papyrus(outdir: str | Path | None = None,
                 if progress:
                     pbar.close()
                 raise RuntimeError(f'Parquet conversion failed: {error}')
+        elif not keep_xz:
+            # Inline conversions are already done
+            _close_converting_pbar(success=True)
 
         if progress:
             pbar.close()
@@ -1131,9 +1101,7 @@ def remove_papyrus(
 
     papyrus_root_mod = pystow.module('papyrus')
 
-    # ------------------------------------------------------------------
     # Nuclear option: wipe everything
-    # ------------------------------------------------------------------
     if papyrus_root:
         if not force:
             confirmation = input(
@@ -1151,9 +1119,7 @@ def remove_papyrus(
         version_files = _get_version_files(files, pv)
         papyrus_version_root = pystow.module('papyrus', pv.pystow_path_key)
 
-        # --------------------------------------------------------------
         # Per-version nuclear option: wipe one version folder
-        # --------------------------------------------------------------
         if version_root:
             if not force:
                 confirmation = input(
@@ -1168,9 +1134,7 @@ def remove_papyrus(
             _update_versions_json(papyrus_root_mod, pv, add=False)
             continue
 
-        # --------------------------------------------------------------
         # Build the set of logical file-type keys to remove
-        # --------------------------------------------------------------
         removal: set = set()
 
         if papyruspp:
@@ -1207,9 +1171,7 @@ def remove_papyrus(
         # Restrict to keys that actually exist in this version's link table
         removal = {ft for ft in removal if ft in version_files}
 
-        # --------------------------------------------------------------
         # Determine which files are present on disk and calculate size
-        # --------------------------------------------------------------
         total = 0
         present: list[str] = []  # ftypes confirmed to exist on disk
 
@@ -1237,23 +1199,20 @@ def remove_papyrus(
         if not present:
             continue
 
-        # --------------------------------------------------------------
         # Remove files
-        # --------------------------------------------------------------
         if progress:
             pbar = tqdm(
                 total=total,
-                desc=f'Removing files from version {pv}',
+                desc=f'Removing version {pv}',
                 unit='B',
                 unit_scale=True,
+                ncols=notebook_safe_ncols(PBAR_NCOLS),
             )
 
         for ftype in present:
             for entry in _iter_entries(version_files[ftype]):
                 fpath = _file_path(papyrus_version_root, ftype, entry['name'])
-                # Defensive only: every entry here was already confirmed
-                # present just above: a file vanishing between that check
-                # and here is an external race, not reachable in normal use.
+                # Defensive: every entry was confirmed present just above
                 if not fpath.is_file():  # pragma: no cover
                     if progress:
                         pbar.update(entry['size'])

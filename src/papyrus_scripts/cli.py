@@ -6,8 +6,9 @@ import ast
 import inspect
 import os
 import sys
+import textwrap
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -19,14 +20,23 @@ from .matchRCSB import get_matches, update_rcsb_data
 from .reader import read_papyrus
 from .subsim_search import FPSubSim2
 from .utils.IO import (
+    PapyrusVersion,
     convert_gz_to_xz,
     convert_xz_to_gz,
+    get_downloaded_versions,
     get_num_rows_in_file,
+    get_papyrus_links,
     papyrus_version_module,
     process_data_version,
 )
 
 CONTEXT_SETTINGS = dict(help_option_names=['-h', '--help'])
+
+#: Parameters naming the Papyrus data directory.
+_DATA_DIR_PARAMS = ('output_directory', 'indir')
+
+#: Left margin of the version list in the help epilog.
+_VERSION_INDENT = 2
 
 
 @click.group(context_settings=CONTEXT_SETTINGS)
@@ -35,13 +45,152 @@ def main() -> None:
     pass
 
 
-@main.command(help='Download Papyrus data.', context_settings=CONTEXT_SETTINGS)
+def _version_sort_key(key: str) -> tuple[int, ...]:
+    """Sort a version key numerically, non-numeric keys last."""
+    try:
+        return tuple(int(part) for part in key.split('.'))
+    except ValueError:
+        return (sys.maxsize,)
+
+
+def _columnize(items: list[str], width: int, indent: int = _VERSION_INDENT) -> list[str]:
+    """Lay *items* out in aligned columns fitting within *width* characters."""
+    if not items:
+        return []
+    column = max(len(item) for item in items) + 2
+    per_line = max(1, (width - indent) // column)
+    return [
+        ' ' * indent + ''.join(item.ljust(column) for item in items[i:i + per_line]).rstrip()
+        for i in range(0, len(items), per_line)
+    ]
+
+
+def _wrap(text: str, width: int, indent: int = _VERSION_INDENT) -> list[str]:
+    """Wrap *text* to *width*, indented by *indent* spaces."""
+    margin = ' ' * indent
+    return textwrap.wrap(text, width=width, initial_indent=margin, subsequent_indent=margin)
+
+
+def _downloadable_versions() -> tuple[list[str], list[str]]:
+    """Return the (canonical, old_style) versions in the bundled links.json."""
+    try:
+        links = get_papyrus_links(offline=True)
+    except (OSError, ValueError):  # unreadable or malformed cache
+        return [], []
+    canonical = sorted((k for k in links if k.count('.') == 2), key=_version_sort_key)
+    old_style = sorted((k for k in links if k.count('.') == 1), key=_version_sort_key)
+    return canonical, old_style
+
+
+def _local_versions() -> list[str]:
+    """Return the versions already downloaded into the default data directory."""
+    try:
+        return [pv.version for pv in get_downloaded_versions()]
+    except (OSError, ValueError):  # unreadable versions.json or unknown version
+        return []
+
+
+def _old_style_aliases(old_style: list[str]) -> list[str]:
+    """Pair each old-style key with the canonical version it resolves to."""
+    pairs = []
+    for key in old_style:
+        try:
+            pairs.append(f'{key} = {PapyrusVersion(version=key).version}')
+        except ValueError:  # present in links.json but not in aliases.json
+            pairs.append(key)
+    return pairs
+
+
+def _data_dir_option(params: Iterable[click.Parameter]) -> str | None:
+    """Return the data-directory flags of *params*, e.g. -o/--out_dir."""
+    for param in params:
+        if param.name in _DATA_DIR_PARAMS:
+            # Short flag first
+            return '/'.join(sorted(param.opts, key=len))
+    return None
+
+
+class VersionListCommand(click.Command):
+    """A click.Command whose --help ends with the versions it accepts."""
+
+    def __init__(self, *args: Any, version_scope: str = 'online',
+                 version_note: str | None = None, **kwargs: Any) -> None:
+        """Store the version-listing settings.
+
+        :param version_scope: 'online' (downloadable) or 'local' (downloaded)
+        :param version_note: sentence appended after the list
+        """
+        self.version_scope = version_scope
+        self.version_note = version_note
+        super().__init__(*args, **kwargs)
+
+    def format_epilog(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        """Append the list of usable Papyrus versions to the help page."""
+        super().format_epilog(ctx, formatter)
+        for line in self._version_lines(max(formatter.width or 80, 40)):
+            formatter.write(f'{line}\n')
+
+    def _version_lines(self, width: int) -> list[str]:
+        """Build the epilog's version section, one entry per returned line."""
+        canonical, old_style = _downloadable_versions()
+        local = self.version_scope == 'local'
+        param_names = {param.name for param in self.params}
+        # Only commands with --all-revisions accept 'all'
+        expands = 'all_revisions' in param_names
+
+        if local:
+            versions = _local_versions()
+            heading = 'Papyrus versions available locally:'
+            empty = "(none yet - run 'papyrus download' first)"
+        else:
+            versions = canonical
+            heading = 'Papyrus versions available for download:'
+            empty = '(release index unavailable)'
+
+        # Example taken from the latest real alias
+        alias = canonical[-1].rsplit('.', 1)[0] if canonical else '2022.08'
+        accepted = "Also accepted: 'latest'"
+        if expands:
+            accepted += (f", 'all', and a two-part alias such as {alias!r} (its latest "
+                         'revision, or every revision with --all-revisions).')
+        else:
+            accepted += f" and a two-part alias such as {alias!r} (its latest revision)."
+        notes = [accepted]
+
+        if old_style:
+            notes.append('Old-style names are accepted too: '
+                         + ', '.join(_old_style_aliases(old_style)) + '.')
+
+        if local:
+            data_dir = _data_dir_option(self.params)
+            hint = 'Versions missing from this list have not been downloaded.'
+            if data_dir:
+                hint += f' Data stored outside the default directory is reached with {data_dir}.'
+            notes.append(hint)
+
+        if self.version_note:
+            notes.append(self.version_note)
+
+        lines = ['', heading, '']
+        lines.extend(_columnize(versions, width) if versions else [' ' * _VERSION_INDENT + empty])
+        for note in notes:
+            lines.append('')
+            lines.extend(_wrap(note, width))
+
+        return lines
+
+
+@main.command(help='Download Papyrus data.', context_settings=CONTEXT_SETTINGS,
+              cls=VersionListCommand, version_scope='online',
+              )
 @click.option('-o', '--out_dir', 'output_directory', type=str, required=False,
               default=None, nargs=1, show_default=True, metavar='OUTDIR',
               help="Directory where Papyrus data will be stored\n(default: pystow's home folder).",
               )
 @click.option('--version', '-V', 'version', required=False, default=['latest'], multiple=True,
-              metavar='YYYY.MM[.R]', help='Version of the Papyrus data to be downloaded (can also be "all").',
+              metavar='YYYY.MM[.R]',
+              help='Version of the Papyrus data to be downloaded, repeatable '
+                   '(can also be "all"). See the list below.',
               )
 @click.option('--more', is_flag=True, required=False, default=False, nargs=1,
               show_default=True, help='Should other data than Papyrus++ be downloaded '
@@ -108,13 +257,16 @@ def download(output_directory: str | None, version: tuple[str, ...] | list[str],
     )
 
 
-@main.command(help='Remove Papyrus data.', context_settings=CONTEXT_SETTINGS)
+@main.command(help='Remove Papyrus data.', context_settings=CONTEXT_SETTINGS,
+              cls=VersionListCommand, version_scope='local',
+              )
 @click.option('-o', '--out_dir', 'output_directory', type=str, required=False,
               default=None, nargs=1, show_default=True, metavar='OUTDIR',
               help="Directory where Papyrus data will be removed\n(default: pystow's home folder).",
               )
 @click.option('--version', '-V', 'version', required=False, default=['latest'], multiple=True,
-              metavar='YYYY.MM[.R]', help='Version of the Papyrus data to be removed.',
+              metavar='YYYY.MM[.R]',
+              help='Version of the Papyrus data to be removed, repeatable. See the list below.',
               )
 @click.option('--papyruspp', is_flag=True, required=False, default=False, nargs=1,
               show_default=True, help='Should Papyrus++ bioactivities be removed.',
@@ -186,6 +338,7 @@ def clean(output_directory: str | None, version: tuple[str, ...] | list[str], pa
 
 @main.command(help='Identify matches of the RCSB PDB data in the Papyrus data.',
               context_settings=CONTEXT_SETTINGS,
+              cls=VersionListCommand, version_scope='local',
               )
 @click.option('--indir', '-i', 'indir', type=str, required=False, default=None, nargs=1,
               metavar='INDIR', show_default=True,
@@ -195,7 +348,9 @@ def clean(output_directory: str | None, version: tuple[str, ...] | list[str], pa
               metavar='OUTFILE', help='Output file containing the PDB-matched Papyrus data.',
               )
 @click.option('--version', '-V', 'version', type=str, required=False, default='latest', nargs=1,
-              metavar='YYYY.MM[.R]', help='Version of the Papyrus data to be mapped (default: latest).',
+              metavar='YYYY.MM[.R]',
+              help='Version of the Papyrus data to be mapped (default: latest). '
+                   'See the list below.',
               )
 @click.option('--more', is_flag=True, required=False, default=False, nargs=1,
               show_default=True, help='Should other data than Papyrus++ be included.',
@@ -300,8 +455,9 @@ def _versioned_outfile(output: str | None, version_: str, multi: bool) -> str | 
 
 @main.command(help='Create a FPSubSim2 library for substructure/similarity searches.',
               context_settings=CONTEXT_SETTINGS,
+              cls=VersionListCommand, version_scope='local',
               )
-@click.option('-i, --indir', 'indir', type=str, required=False, default=None, nargs=1,
+@click.option('-i', '--indir', 'indir', type=str, required=False, default=None, nargs=1,
               metavar='INDIR', show_default=True,
               help="Directory where Papyrus data is stored\n(default: pystow's home folder).",
               )
@@ -311,7 +467,8 @@ def _versioned_outfile(output: str | None, version_: str, multi: bool) -> str | 
               )
 @click.option('--version', '-V', 'version', type=str, required=False, default=['latest'],
               multiple=True, metavar='YYYY.MM[.R]',
-              help='Version of the Papyrus data to be mapped (default: latest).',
+              help='Version of the Papyrus data to be mapped (default: latest), '
+                   'repeatable. See the list below.',
               )
 @click.option('-3D', 'is3D', is_flag=True, required=False, default=False, nargs=1,
               show_default=True, help='Toggle matching the non-standardized 3D data.',
@@ -335,10 +492,7 @@ def fpsubsim2(indir: str | None, output: str | None, version: tuple[str, ...], i
     """CLI to create a database for similarity and substructure searches."""
     if fingerprint_help:
         fp_name_list, fp_no_parameter_list, fp_parameter_list = [], [], []
-        # Fingerprint (unlike a leaf subclass) always has subclasses, so
-        # derived() always returns a list here. Every concrete subclass
-        # overrides __init__ with its own no-argument signature; mypy only
-        # sees the abstract base's.
+        # derived() returns a list here; mypy misses subclasses' no-arg __init__
         for fp_type in Fingerprint.derived():  # type: ignore[union-attr]
             try:
                 # Skip fingerprints whose optional dependencies (openbabel,
@@ -390,10 +544,7 @@ def fpsubsim2(indir: str | None, output: str | None, version: tuple[str, ...], i
                                      progress=verbose, njobs=njobs,
                                      )
     else:
-        # Fingerprint (unlike a leaf subclass) always has subclasses, so
-        # derived() always returns a list here. Every concrete subclass
-        # overrides __init__ with its own no-argument signature; mypy only
-        # sees the abstract base's.
+        # derived() returns a list here; mypy misses subclasses' no-arg __init__
         fp_correct_values = {}
         for fp_class in Fingerprint.derived():  # type: ignore[union-attr]
             try:
@@ -435,6 +586,7 @@ def fpsubsim2(indir: str | None, output: str | None, version: tuple[str, ...], i
 @main.command(
     help='Transform the compression of Papyrus files from LZMA to Gzip and vice-versa.',
     context_settings=CONTEXT_SETTINGS,
+    cls=VersionListCommand, version_scope='local',
 )
 @click.option('-i', '--indir', 'indir', type=str, required=False, default=None, nargs=1,
               metavar='INDIR', show_default=True,
@@ -442,7 +594,8 @@ def fpsubsim2(indir: str | None, output: str | None, version: tuple[str, ...], i
               )
 @click.option('-v', '--version', 'version', type=str, required=False, default='latest',
               multiple=False, metavar='YYYY.MM[.R]',
-              help='Version of the Papyrus data to be transformed (default: latest).',
+              help='Version of the Papyrus data to be transformed (default: latest). '
+                   'See the list below.',
               )
 @click.option('-f', '--format', 'format', type=click.Choice(['xz', 'gzip']),
               required=False, default=None, nargs=1, show_default=True, multiple=False,
@@ -467,10 +620,7 @@ def convert(indir: str | None, version: str, format: str | None,
     xz_files = [f for f in version_dir.rglob('*') if f.is_file() and f.name.lower().endswith('.xz')]
     gz_files = [f for f in version_dir.rglob('*') if f.is_file() and f.name.lower().endswith('.gz')]
 
-    # Converting to Gzip needs the .xz originals - download_papyrus() deletes
-    # them by default after converting tabular files to Parquet, so their
-    # absence alongside .parquet files means they must be re-fetched rather
-    # than simply being missing/not-yet-downloaded.
+    # .xz originals are deleted after Parquet conversion
     if not xz_files and format in (None, 'gzip'):
         parquet_files = [f for f in version_dir.rglob('*.parquet') if f.is_file()]
         if parquet_files:
@@ -489,7 +639,7 @@ def convert(indir: str | None, version: str, format: str | None,
             format = 'xz'
         else:
             raise ValueError(
-                'Equal number of LZMA and GZIP files — please specify the output format.',
+                'Equal number of LZMA and GZIP files - please specify the output format.',
             )
 
     for filepath in version_dir.rglob('*'):
@@ -511,9 +661,14 @@ def convert(indir: str | None, version: str, format: str | None,
     help='Run extensive reader.py tests against real, locally downloaded Papyrus data '
          '(network/I-O heavy - opt-in, not part of the routine test suite).',
     context_settings=CONTEXT_SETTINGS,
+    cls=VersionListCommand, version_scope='local',
+    version_note='With --download, any version available for download may be given, '
+                 'not only the ones listed above.',
 )
 @click.option('-V', '--version', 'version', type=str, required=False, default='latest', nargs=1,
-              metavar='YYYY.MM[.R]', help='Version of the Papyrus data to test against (default: latest).',
+              metavar='YYYY.MM[.R]',
+              help='Version of the Papyrus data to test against (default: latest). '
+                   'See the list below.',
               )
 @click.option('-i', '--indir', 'indir', type=str, required=False, default=None, nargs=1,
               metavar='INDIR', show_default=True,

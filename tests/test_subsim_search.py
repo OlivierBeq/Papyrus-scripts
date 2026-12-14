@@ -10,7 +10,10 @@ explicitly patch its HAS_* flag rather than rely on ambient absence, since
 these must pass regardless of what's actually installed.
 """
 
+import ast
+import contextlib
 import itertools
+import multiprocessing
 import queue
 import shutil
 import tempfile
@@ -20,8 +23,12 @@ from unittest.mock import ANY, MagicMock, call, patch
 
 import numpy as np
 import polars as pl
-import pytest
 from rdkit import Chem
+
+try:
+    import pytest
+except ImportError:  # only used for a warning filter
+    pytest = None
 
 from src.papyrus_scripts import fingerprint as fp
 from src.papyrus_scripts import subsim_search as ss
@@ -40,6 +47,15 @@ from src.papyrus_scripts.subsim_search import (
     _padding_for,
     _serialize_substruct_lib,
     _validate_fingerprints,
+)
+from src.papyrus_scripts.utils import IO
+from src.papyrus_scripts.utils.IO import PBAR_NCOLS
+
+
+#: pytables raises from a node finalizer at GC
+_ignore_pytables_finalizer_noise = (
+    pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
+    if pytest is not None else (lambda cls: cls)
 )
 
 
@@ -696,6 +712,8 @@ class TestAddFingerprint(unittest.TestCase):
             ),
             patch.object(ss, 'PyTablesMultiFpStorageBackend') as mock_backend_cls,
             patch.object(ss, 'MolSupplier'),
+            patch.object(ss.shutil, 'copyfile'),
+            patch.object(ss, 'replace_with_retry'),
         ):
             engine.add_fingerprint(fingerprint=fp, papyrus_sd_file='mols.sd', progress=False, total=10)
         mock_backend_cls.return_value.change_fp_for_append.assert_called_once_with(fp)
@@ -1171,7 +1189,7 @@ class TestPyTablesMultiFpStorageBackend(unittest.TestCase):
             supplier.__iter__.return_value = iter([(1, mol), (2, mol)])
             backend.append_fps(supplier, progress=False, total=2, sort=True)
         # +1: continues after the last existing fp_id (5) rather than reusing it.
-        supplier.set_start_progress_total.assert_called_once_with(6, False, 2)
+        supplier.set_start_progress_total.assert_called_once_with(6, False, 2, None)
         mock_sort.assert_called_once()
 
     def test_append_fps_final_partial_batch_without_sort(self):
@@ -1703,7 +1721,10 @@ class TestParallelCreateProgressReporting(unittest.TestCase):
                 n_shards=1, pattern_holder_bits=2048,
             )
 
-        mock_tqdm.assert_called_once_with(total=10, smoothing=0.0, desc=ANY)
+        # ncols: every bar in the package is fixed to the same width.
+        mock_tqdm.assert_called_once_with(
+            total=10, smoothing=0.0, desc=ANY, ncols=PBAR_NCOLS,
+        )
         pbar.update.assert_has_calls([call(5), call(3), call(2)])
         pbar.close.assert_called_once()
         for proc in process_instances:
@@ -1717,7 +1738,7 @@ class TestParallelCreateProgressReporting(unittest.TestCase):
 # from one node's __del__ during later GC (pytables 3.11.1). Reproduces with
 # bare pytables calls alone - a pytables finalizer bug, not a leak in
 # FPSubSim2/sort_db_file; silenced rather than worked around.
-@pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
+@_ignore_pytables_finalizer_noise
 class TestFPSubSim2AllFingerprints(unittest.TestCase):
     """End-to-end (unmocked): build a real .h5 db with every fingerprint type and query it."""
 
@@ -1769,6 +1790,401 @@ class TestFPSubSim2AllFingerprints(unittest.TestCase):
                 self.assertGreaterEqual(result.height, 1)
                 score_col = [c for c in result.columns if c.startswith('Tanimoto')][0]
                 self.assertAlmostEqual(result[score_col].max(), 1.0, places=3)
+
+
+@unittest.skipUnless(HAS_TABLES and HAS_FPSIM2, 'requires tables and FPSim2')
+@_ignore_pytables_finalizer_noise
+class TestBuildLeavesNoOpenHandle(unittest.TestCase):
+    """A finished build leaves no HDF5 handle open."""
+
+    SMILES = ['CCO', 'c1ccccc1', 'c1ccccc1O', 'CC(=O)O', 'CC(=O)Oc1ccccc1C(=O)O']
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.sd_file = self.tmpdir / 'molecules.sd'
+        with Chem.SDWriter(str(self.sd_file)) as writer:
+            for smi in self.SMILES:
+                writer.write(Chem.MolFromSmiles(smi))
+
+    def _build(self, n_shards):
+        h5_file = self.tmpdir / f'shards_{n_shards}.h5'
+        FPSubSim2().create(
+            sd_file=self.sd_file, outfile=h5_file,
+            fingerprint=[MorganFingerprint(nBits=128)],
+            progress=False, njobs=1, n_shards=n_shards,
+        )
+        return h5_file
+
+    def test_the_database_can_be_renamed_once_built(self):
+        # A file still open cannot be renamed on Windows.
+        for n_shards in (1, 2, 4, 8):
+            with self.subTest(n_shards=n_shards):
+                h5_file = self._build(n_shards)
+                moved = h5_file.with_suffix('.moved')
+                h5_file.replace(moved)      # raises PermissionError if held open
+                moved.replace(h5_file)
+                self.assertTrue(h5_file.is_file())
+
+    def test_no_build_artefact_is_left_behind(self):
+        h5_file = self._build(ss.DEFAULT_N_SHARDS_SINGLE_PROCESS)
+        leftovers = sorted(
+            p.name for p in self.tmpdir.iterdir() if '.building' in p.name or '.sorting' in p.name
+        )
+        self.assertEqual(leftovers, [])
+        self.assertTrue(h5_file.is_file())
+
+    def test_pytables_registry_is_empty_afterwards(self):
+        self._build(ss.DEFAULT_N_SHARDS_SINGLE_PROCESS)
+        self.assertEqual(list(ss.tb.file._open_files.filenames), [])
+
+
+@unittest.skipUnless(HAS_TABLES, 'requires tables')
+class TestCloseOpenHdf5Handles(unittest.TestCase):
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.path = self.tmpdir / 'db.h5'
+        with ss.tb.open_file(self.path, mode='w') as h5file:
+            h5file.create_array(h5file.root, 'x', [1, 2, 3])
+
+    def test_closes_a_handle_this_process_left_open(self):
+        handle = ss.tb.open_file(self.path, mode='r')
+        self.addCleanup(lambda: handle.isopen and handle.close())
+        with self.assertWarns(UserWarning):
+            closed = ss.close_open_hdf5_handles(self.path)
+        self.assertEqual(closed, [self.path])
+        self.assertFalse(handle.isopen)
+
+    def test_leaves_other_files_alone(self):
+        other = self.tmpdir / 'other.h5'
+        with ss.tb.open_file(other, mode='w'):
+            pass
+        handle = ss.tb.open_file(other, mode='r')
+        self.addCleanup(handle.close)
+        self.assertEqual(ss.close_open_hdf5_handles(self.path), [])
+        self.assertTrue(handle.isopen)
+
+    def test_says_nothing_when_there_is_nothing_to_close(self):
+        import warnings as _warnings
+        with _warnings.catch_warnings(record=True) as caught:
+            _warnings.simplefilter('always')
+            self.assertEqual(ss.close_open_hdf5_handles(self.path), [])
+        self.assertEqual(caught, [])
+
+    def test_a_path_that_does_not_exist_is_not_an_error(self):
+        self.assertEqual(ss.close_open_hdf5_handles(self.tmpdir / 'nope.h5'), [])
+
+
+@unittest.skipUnless(HAS_TABLES, 'requires tables')
+class TestSortDbFileCleansUpAfterItself(unittest.TestCase):
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.path = self.tmpdir / 'db.h5'
+        with ss.tb.open_file(self.path, mode='w') as h5file:
+            h5file.create_group(h5file.root, 'similarity_info', 'infos')
+            h5file.create_array(h5file.root, 'x', [1, 2, 3])
+
+    def test_a_failed_replace_leaves_no_half_sorted_copy(self):
+        with patch.object(ss, 'replace_with_retry', side_effect=PermissionError('held')):
+            with self.assertRaises(PermissionError):
+                ss.sort_db_file(self.path)
+        self.assertEqual(
+            [p.name for p in self.tmpdir.iterdir() if p.name.endswith('.sorting')], [])
+
+    def test_a_stale_sorting_file_is_removed_before_starting(self):
+        stale = self.path.with_name(self.path.name + '.sorting')
+        stale.write_bytes(b'junk from an interrupted run')
+        ss.sort_db_file(self.path)
+        self.assertFalse(stale.exists())
+        self.assertTrue(self.path.is_file())
+
+
+class _FiringWatcher(IO.InterruptWatcher):
+    """A watcher that reports a Ctrl-C once it has been checked *after* times."""
+
+    def __init__(self, after: int = 1):
+        super().__init__()
+        self.after = after
+        self.checks = 0
+
+    def check(self) -> None:
+        self.checks += 1
+        if self.checks >= self.after:
+            self.request()
+        super().check()
+
+
+@contextlib.contextmanager
+def press_ctrl_c_after(checks: int = 1, module=ss):
+    """Make *module*'s next guarded task see a Ctrl-C after *checks* checks."""
+    watcher = _FiringWatcher(after=checks)
+
+    @contextlib.contextmanager
+    def fake_watch():
+        yield watcher
+
+    with patch.object(module, 'watch_for_interrupt', fake_watch):
+        yield watcher
+
+
+@unittest.skipUnless(HAS_TABLES, 'requires tables')
+class TestEveryLongTaskStopsOnCtrlC(unittest.TestCase):
+    """RDKit swallows SIGINT, so long loops must poll the watcher."""
+
+    SMILES = ['CCO', 'c1ccccc1', 'c1ccccc1O', 'CC(=O)O', 'CC(=O)Oc1ccccc1C(=O)O',
+              'CCCCN', 'c1ccncc1', 'CC(C)Cc1ccc(cc1)C(C)C(=O)O']
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.sd_file = self.tmpdir / 'molecules.sd'
+        with Chem.SDWriter(str(self.sd_file)) as writer:
+            for i, smi in enumerate(self.SMILES):
+                mol = Chem.MolFromSmiles(smi)
+                mol.SetProp('connectivity', f'CONN{i}')
+                writer.write(mol)
+
+    def _build(self, name='db.h5', **kwargs):
+        h5_file = self.tmpdir / name
+        FPSubSim2().create(
+            sd_file=self.sd_file, outfile=h5_file,
+            fingerprint=[MorganFingerprint(nBits=128)],
+            progress=False, njobs=1, n_shards=2, **kwargs,
+        )
+        return h5_file
+
+    def _leftovers(self):
+        return sorted(p.name for p in self.tmpdir.iterdir()
+                      if '.building' in p.name or '.sorting' in p.name)
+
+    def test_single_process_build_stops(self):
+        h5_file = self.tmpdir / 'interrupted.h5'
+        with press_ctrl_c_after(3) as watcher:
+            with self.assertRaises(KeyboardInterrupt):
+                FPSubSim2().create(
+                    sd_file=self.sd_file, outfile=h5_file,
+                    fingerprint=[MorganFingerprint(nBits=128)],
+                    progress=False, njobs=1, n_shards=2,
+                )
+        self.assertEqual(watcher.checks, 3)  # stopped mid-loop, not at the end
+        self.assertFalse(h5_file.exists())
+        self.assertEqual(self._leftovers(), [])
+
+    def test_parallel_build_stops(self):
+        # progress=True makes the parent poll its children
+        h5_file = self.tmpdir / 'interrupted_parallel.h5'
+        with press_ctrl_c_after(1):
+            with self.assertRaises(KeyboardInterrupt):
+                FPSubSim2().create(
+                    sd_file=self.sd_file, outfile=h5_file,
+                    fingerprint=[MorganFingerprint(nBits=128)],
+                    progress=True, njobs=2,  # shard count follows njobs here
+                )
+        self.assertFalse(h5_file.exists())
+        self.assertEqual(self._leftovers(), [])
+        self.assertEqual(multiprocessing.active_children(), [])
+
+    def test_sort_db_file_stops(self):
+        h5_file = self._build('to_sort.h5')
+        before = h5_file.stat().st_size
+        with press_ctrl_c_after(1):
+            with self.assertRaises(KeyboardInterrupt):
+                ss.sort_db_file(h5_file)
+        # An interrupted sort leaves the original untouched.
+        self.assertEqual(h5_file.stat().st_size, before)
+        self.assertEqual(self._leftovers(), [])
+
+    def test_add_molecules_stops(self):
+        h5_file = self._build('to_extend.h5')
+        engine = FPSubSim2()
+        engine.load(h5_file)
+        with press_ctrl_c_after(2):
+            with self.assertRaises(KeyboardInterrupt):
+                engine.add_molecules(papyrus_sd_file=self.sd_file, progress=False)
+
+    def test_sharded_substructure_search_stops(self):
+        h5_file = self._build('to_search.h5')
+        engine = FPSubSim2()
+        engine.load(h5_file)
+        lib = engine.get_substructure_lib()
+        with press_ctrl_c_after(1):
+            with self.assertRaises(KeyboardInterrupt):
+                lib.GetMatches('c1ccccc1', parallel=False)
+
+    def test_an_uninterrupted_build_is_unaffected(self):
+        h5_file = self._build('untouched.h5')
+        self.assertTrue(h5_file.is_file())
+        self.assertEqual(self._leftovers(), [])
+
+
+@unittest.skipUnless(HAS_TABLES, 'requires tables')
+class TestSubstructureSearchGivesTheSignalBack(unittest.TestCase):
+    """Matching takes SIGINT from Python; it must be given back afterwards."""
+
+    def _lib(self):
+        lib = ss.PapyrusSubstructureLibrary.__new__(ss.PapyrusSubstructureLibrary)
+        lib.fp_filename = 'unused.h5'
+        lib.mol_ids = None
+        return lib
+
+    def test_the_signal_is_rearmed_after_a_search(self):
+        lib = self._lib()
+        with patch.object(ss, 'rearm_python_interrupt') as mock_rearm:
+            with patch.object(ss.SubstructLibrary, 'GetMatches', return_value=[]):
+                with patch.object(ss.PapyrusSubstructureLibrary, '__len__', return_value=1):
+                    lib.GetMatches('c1ccccc1')
+        mock_rearm.assert_called_once_with()
+
+    def test_the_signal_is_rearmed_even_when_the_search_fails(self):
+        lib = self._lib()
+        with patch.object(ss, 'rearm_python_interrupt') as mock_rearm:
+            with patch.object(ss.SubstructLibrary, 'GetMatches', side_effect=RuntimeError('boom')):
+                with patch.object(ss.PapyrusSubstructureLibrary, '__len__', return_value=1):
+                    with self.assertRaises(RuntimeError):
+                        lib.GetMatches('c1ccccc1')
+        mock_rearm.assert_called_once_with()
+
+
+class TestEveryRdkitLoopAsksAboutCtrlC(unittest.TestCase):
+    """Every AddMol loop checks the watcher."""
+
+    @staticmethod
+    def _enclosing_loops(tree, node):
+        """Return the for/while statements containing *node*, outermost first."""
+        loops = []
+        for parent in ast.walk(tree):
+            if not isinstance(parent, (ast.For, ast.While)):
+                continue
+            if any(child is node for child in ast.walk(parent)):
+                loops.append(parent)
+        return loops
+
+    def test_addmol_loops_check_the_watcher(self):
+        source = Path(ss.__file__).read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        unguarded = []
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == 'AddMol'):
+                continue
+            loops = self._enclosing_loops(tree, node)
+            if not loops:
+                continue
+            checks = [
+                call for loop in loops for call in ast.walk(loop)
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and call.func.attr == 'check'
+            ]
+            if not checks:
+                unguarded.append(node.lineno)
+        # Worker processes are exempt: the parent terminates them.
+        worker_lines = {
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name.endswith('worker_process')
+            for node in ast.walk(node) if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute) and node.func.attr == 'AddMol'
+        }
+        self.assertEqual([line for line in unguarded if line not in worker_lines], [])
+
+
+class TestAddFingerprintToARealDatabase(unittest.TestCase):
+    """A fingerprint added later must search exactly like one built in."""
+
+    SMILES = ['CCO', 'c1ccccc1', 'c1ccccc1O', 'CC(=O)O', 'CC(=O)Oc1ccccc1C(=O)O',
+              'CCCCN', 'c1ccncc1', 'CC(C)Cc1ccc(cc1)C(C)C(=O)O', 'C1CCCCC1', 'OCCO']
+    QUERIES = ['c1ccccc1O', 'CCO', 'CC(=O)O']
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.sd_file = self.tmpdir / 'molecules.sd'
+        with Chem.SDWriter(str(self.sd_file)) as writer:
+            for smi in self.SMILES:
+                writer.write(Chem.MolFromSmiles(smi))
+        self.morgan = MorganFingerprint(nBits=128)
+        self.atom_pair = fp.AtomPairFingerprint(nBits=256)
+
+    def _build(self, name, fingerprints):
+        h5_file = self.tmpdir / name
+        engine = FPSubSim2()
+        engine.create(sd_file=self.sd_file, outfile=h5_file, fingerprint=fingerprints,
+                      progress=False, njobs=1, n_shards=2)
+        return engine
+
+    def _search(self, h5_file, fingerprint, query):
+        engine = FPSubSim2()
+        engine.load(h5_file)
+        hits = engine.get_similarity_lib(repr(fingerprint)).similarity(query, threshold=0.0)
+        return sorted(zip(hits['InChIKey'].to_list(), np.round(hits[hits.columns[-1]].to_numpy(), 6),
+                          strict=True))
+
+    def _leftovers(self):
+        return sorted(p.name for p in self.tmpdir.iterdir()
+                      if p.name.endswith(('.adding', '.sorting', '.building')))
+
+    def test_an_added_fingerprint_finds_what_a_built_in_one_finds(self):
+        added = self._build('added.h5', [self.morgan])
+        added.add_fingerprint(self.atom_pair, self.sd_file, progress=False)
+        reference = self._build('reference.h5', [self.morgan, self.atom_pair])
+
+        self.assertEqual(set(added.available_fingerprints), {repr(self.morgan), repr(self.atom_pair)})
+        for query in self.QUERIES:
+            with self.subTest(query=query):
+                found = self._search(added.h5_filename, self.atom_pair, query)
+                self.assertEqual(len(found), len(self.SMILES))
+                self.assertEqual(found, self._search(reference.h5_filename, self.atom_pair, query))
+        # The existing fingerprint is untouched
+        self.assertEqual(self._search(added.h5_filename, self.morgan, 'CCO'),
+                         self._search(reference.h5_filename, self.morgan, 'CCO'))
+        self.assertEqual(self._leftovers(), [])
+
+    def test_ctrl_c_leaves_the_database_as_it_was(self):
+        engine = self._build('db.h5', [self.morgan])
+        before = engine.h5_filename.read_bytes()
+        with press_ctrl_c_after(3), self.assertRaises(KeyboardInterrupt):
+            engine.add_fingerprint(self.atom_pair, self.sd_file, progress=False)
+        self.assertEqual(engine.h5_filename.read_bytes(), before)
+        self.assertEqual(list(engine.available_fingerprints), [repr(self.morgan)])
+        self.assertEqual(self._leftovers(), [])
+
+    def test_a_failure_while_sorting_leaves_the_database_as_it_was(self):
+        engine = self._build('db.h5', [self.morgan])
+        before = engine.h5_filename.read_bytes()
+        with patch.object(ss, 'sort_db_file', side_effect=OSError('disk full')), \
+                self.assertRaises(OSError):
+            engine.add_fingerprint(self.atom_pair, self.sd_file, progress=False)
+        self.assertEqual(engine.h5_filename.read_bytes(), before)
+        self.assertEqual(self._leftovers(), [])
+
+    def test_disk_usage_estimate(self):
+        # File sizes vary with the HDF5 build
+        engine = self._build('db.h5', [self.morgan])
+        current = engine.h5_filename.stat().st_size
+        usage = engine.fingerprint_disk_usage(self.atom_pair)
+        n = len(self.SMILES)
+        uncompressed = n * ss._fp_row_size(self.atom_pair.length)
+        index = n * 16
+        # Uncompressed, as an upper bound
+        self.assertEqual(usage.added, uncompressed + index)
+        # Grown working copy plus its sorted copy
+        self.assertEqual(usage.peak, (current + uncompressed + index) + (current + usage.added))
+
+    def test_row_size_follows_the_fingerprint_length(self):
+        # fp_id and popcnt (int64 each) plus the bits, in 64-bit words.
+        self.assertEqual(ss._fp_row_size(256), 8 + 256 // 8 + 8)
+        self.assertEqual(ss._fp_row_size(2048), 8 + 2048 // 8 + 8)
+
+    def test_a_wider_fingerprint_takes_more_space(self):
+        engine = self._build('db.h5', [self.morgan])
+        narrow = engine.fingerprint_disk_usage(fp.AtomPairFingerprint(nBits=256))
+        wide = engine.fingerprint_disk_usage(fp.AtomPairFingerprint(nBits=4096))
+        self.assertGreater(wide.added, narrow.added)
+        self.assertGreater(wide.peak, narrow.peak)
 
 
 if __name__ == '__main__':
