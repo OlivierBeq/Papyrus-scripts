@@ -56,14 +56,14 @@ _PRESET = 3
 
 #: Sort key of the files sorted by molecule
 SORTED_KEYS = {
-    **{ftype: 'connectivity' for ftype in ('papyrus++', '2D_papyrus', '2D_structures', '2D_mold2', '2D_cddd',
-                                           '2D_mordred', '2D_fingerprint')},
-    **{ftype: 'InChIKey' for ftype in ('3D_structures', '3D_mordred', '3D_fingerprint')},
+    **dict.fromkeys(('papyrus++', '2D_papyrus', '2D_structures', '2D_mold2', '2D_cddd', '2D_mordred',
+                     '2D_fingerprint'), 'connectivity'),
+    **dict.fromkeys(('3D_structures', '3D_mordred', '3D_fingerprint'), 'InChIKey'),
 }
 #: Columns the tests rely on
 REQUIRED_COLUMNS = {
-    **{ftype: ('Activity_ID', 'Quality', 'source', 'target_id', 'accession', 'InChIKey', 'pchembl_value',
-               'type_IC50', 'type_EC50', 'type_KD', 'type_Ki') for ftype in BIOACTIVITY_FTYPES},
+    **dict.fromkeys(BIOACTIVITY_FTYPES, ('Activity_ID', 'Quality', 'source', 'target_id', 'accession', 'InChIKey',
+                                         'pchembl_value', 'type_IC50', 'type_EC50', 'type_KD', 'type_Ki')),
     'proteins': ('target_id', 'Organism', 'Classification'),
 }
 
@@ -573,7 +573,7 @@ def registered_version(version: str, old_fmt: str):
 
 
 #: Bytes measured from per file type
-_MEASURE_CAPS = {**{ftype: MAX_BYTES for ftype in BIOACTIVITY_FTYPES}, '3D_papyrus': 60 * 2 ** 20,
+_MEASURE_CAPS = {**dict.fromkeys(BIOACTIVITY_FTYPES, MAX_BYTES), '3D_papyrus': 60 * 2 ** 20,
                  'proteins_unirep': 12 * 2 ** 20, 'proteins_prodec': 12 * 2 ** 20}
 _MEASURE_DEFAULT_CAP = 3 * 2 ** 20
 

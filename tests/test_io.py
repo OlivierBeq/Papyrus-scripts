@@ -2208,7 +2208,7 @@ def _run_ctrl_c_child(source: str, guarded: bool = True, timeout: float = 60.0) 
         script.write_text(source.format(repo=repo, guarded=guarded), encoding='utf-8')
         out_path = Path(tmpdir) / 'out.txt'
         with open(out_path, 'w', encoding='utf-8') as out:
-            proc = subprocess.Popen(
+            proc = subprocess.Popen(  # noqa: S603 - runs our own script
                 [sys.executable, str(script)], cwd=repo, stdout=out,
                 stderr=subprocess.STDOUT,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,

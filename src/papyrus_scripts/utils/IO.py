@@ -107,6 +107,7 @@ class InterruptWatcher:
     """Records a Ctrl-C that Python did not see."""
 
     def __init__(self) -> None:
+        """Start with no Ctrl-C recorded."""
         self._requested = False
 
     @property

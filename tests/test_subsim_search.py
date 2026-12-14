@@ -51,7 +51,6 @@ from src.papyrus_scripts.subsim_search import (
 from src.papyrus_scripts.utils import IO
 from src.papyrus_scripts.utils.IO import PBAR_NCOLS
 
-
 #: pytables raises from a node finalizer at GC
 _ignore_pytables_finalizer_noise = (
     pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')

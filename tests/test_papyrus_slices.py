@@ -195,7 +195,7 @@ def test_trim_sd():
 
 
 def test_decompress_steps_stops_at_the_end():
-    data = random.Random(0).randbytes(3 * ps.STEP)  # incompressible
+    data = random.Random(0).randbytes(3 * ps.STEP)  # noqa: S311 - incompressible
     raw = lzma.compress(data)
     text, steps, complete = ps.decompress_steps(raw)
     assert complete and text == data and steps[-1][0] == len(raw) and len(steps) > 3

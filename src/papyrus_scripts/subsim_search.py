@@ -311,10 +311,8 @@ def _close_open_nodes(h5file) -> None:
     for node in nodes:
         if node is getattr(h5file, 'root', None):
             continue
-        try:
+        with contextlib.suppress(Exception):  # a node already closed is fine
             node._f_close()
-        except Exception:  # noqa: BLE001 - a node already closed is fine
-            pass
 
 
 @contextlib.contextmanager

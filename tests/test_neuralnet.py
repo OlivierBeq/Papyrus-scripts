@@ -215,7 +215,7 @@ class TestDeviceOverride(unittest.TestCase):
             repo = Path(__file__).resolve().parents[1]
             env = {**os.environ, 'CUDA_VISIBLE_DEVICES': '-1',
                    'PYTHONPATH': os.pathsep.join(filter(None, [str(repo), os.environ.get('PYTHONPATH')]))}
-            done = subprocess.run(
+            done = subprocess.run(  # noqa: S603 - runs our own script
                 [sys.executable, '-c', _NO_GPU_CHILD], cwd=repo, env=env,
                 capture_output=True, text=True, timeout=300,
             )
