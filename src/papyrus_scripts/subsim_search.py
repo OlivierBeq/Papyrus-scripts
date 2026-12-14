@@ -332,6 +332,8 @@ def close_open_hdf5_handles(*paths: str | Path) -> list[Path]:
     :param paths: files whose handles to close
     :returns: the paths that had a handle open
     """
+    if not HAS_TABLES:
+        return []
     wanted = {Path(path).resolve(): Path(path) for path in paths}
     closed = []
     for handler in list(tb.file._open_files.handlers):

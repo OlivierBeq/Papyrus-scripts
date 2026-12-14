@@ -2091,6 +2091,7 @@ class TestEveryRdkitLoopAsksAboutCtrlC(unittest.TestCase):
         self.assertEqual([line for line in unguarded if line not in worker_lines], [])
 
 
+@unittest.skipUnless(HAS_TABLES and HAS_FPSIM2, 'requires tables and FPSim2')
 class TestAddFingerprintToARealDatabase(unittest.TestCase):
     """A fingerprint added later must search exactly like one built in."""
 

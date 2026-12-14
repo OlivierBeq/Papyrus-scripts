@@ -112,8 +112,8 @@ class TestAllFingerprintsConstruct(unittest.TestCase):
                     without_optional_dependencies(**flags), self.assertRaises(ImportError) as caught:
                 cls()
             # The message names what is missing, and only that.
-            for dependency in ('openbabel', 'FPSim2'):
-                if dependency in missing:
+            for dependency, installed in (('openbabel', PYBEL_AVAILABLE), ('FPSim2', FPSIM2_AVAILABLE)):
+                if dependency in missing or not installed:
                     self.assertIn(dependency, str(caught.exception))
                 else:
                     self.assertNotIn(dependency, str(caught.exception))
