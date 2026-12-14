@@ -138,7 +138,7 @@ class BaseNN:
             )),
         ]
         # Mixin: the skorch NeuralNet subclass supplies the members used below
-        kwargs.setdefault('device', _default_device())  # allow overriding via device= kwarg
+        kwargs.setdefault('device', device if device is not None else _default_device())
         super().__init__(  # type: ignore[call-arg]
             module=_MLP,
             optimizer=torch.optim.Adam,
