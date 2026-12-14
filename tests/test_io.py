@@ -28,6 +28,7 @@ from unittest import mock
 import pandas as pd
 import polars as pl
 import pyarrow.parquet as pq
+import rdkit
 from rdkit import Chem
 
 from src.papyrus_scripts.utils import IO
@@ -2162,10 +2163,17 @@ class TestWatchForInterrupt(unittest.TestCase):
         self.assertNotIn('NEVER ARRIVED', result, result)
 
     @unittest.skipUnless(sys.platform == 'win32', 'the hijack this works around is Windows-only')
-    def test_rdkit_leaves_the_session_deaf_without_the_guard(self):
-        # Fails once RDKit stops taking the signal, so the guard can go.
+    def test_rdkit_before_2026_09_leaves_the_session_deaf_without_the_guard(self):
+        # The guard can go once RDKit older than 2026.09 is no longer supported
         result = _run_ctrl_c_child(_CTRL_C_RDKIT_CHILD, guarded=False)
-        self.assertIn('NEVER ARRIVED', result, result)
+        if RDKIT_TAKES_CTRL_C:
+            self.assertIn('NEVER ARRIVED', result, result)
+        else:
+            self.assertIn('WATCHER FIRED', result, result)
+
+
+#: RDKit swallows Ctrl-C before 2026.09
+RDKIT_TAKES_CTRL_C = tuple(int(part) for part in rdkit.__version__.split('.')[:2]) < (2026, 9)
 
 
 #: Fingerprints in a loop and reports whether Ctrl-C reached it
