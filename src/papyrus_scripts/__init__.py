@@ -36,4 +36,4 @@ from .utils import IO, UniprotMatch
 from .utils.IO import PapyrusVersion
 from .utils.mol_reader import MolSupplier
 
-__version__ = '3.0.2'
+__version__ = '3.1.0'
