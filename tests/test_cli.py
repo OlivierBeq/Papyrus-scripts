@@ -147,6 +147,7 @@ class TestFpsubsim2FingerprintHelp(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn('Morgan', result.output)
         self.assertIn('radius', result.output)
+        self.assertIn('RDKPatternFingerprint (or RDKitPattern, Pattern)', result.output)
 
 
 class TestFpsubsim2OutputNone(unittest.TestCase):
@@ -182,6 +183,13 @@ class TestFpsubsim2FingerprintParsing(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         fps = create.call_args.kwargs['fingerprint']
         self.assertEqual(fps[0].params['radius'], 3)
+
+    def test_fingerprint_synonym(self):
+        result, create = self._invoke('--fingerprint', 'Pattern;fpSize=1024')
+        self.assertEqual(result.exit_code, 0, result.output)
+        fps = create.call_args.kwargs['fingerprint']
+        self.assertEqual(fps[0].name, 'RDKPatternFingerprint')
+        self.assertEqual(fps[0].length, 1024)
 
     def test_unknown_fingerprint_name_exits(self):
         result, create = self._invoke('--fingerprint', 'NotAFingerprint')

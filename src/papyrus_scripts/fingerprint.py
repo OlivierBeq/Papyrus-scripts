@@ -327,13 +327,24 @@ class FP4Fingerprint(OBFingerprint):
                                              'FP4')
 
 
+#: Synonyms of fingerprint names
+FP_NAME_ALIASES: dict[str, str] = {
+    'RDKit': 'RDKFingerprint',
+    'RDKitTopological': 'RDKFingerprint',
+    'Topological': 'RDKFingerprint',
+    'RDKitPattern': 'RDKPatternFingerprint',
+    'Pattern': 'RDKPatternFingerprint',
+}
+
+
 def get_fp_from_name(fp_name: str, **kwargs: Any) -> Fingerprint:
     """Get a Fingerprint instance for the given name.
 
-    :param fp_name: name of the fingerprint (e.g. 'Morgan', 'MACCSKeys')
+    :param fp_name: name of the fingerprint (e.g. 'Morgan', 'MACCSKeys') or one of its synonyms
     :param kwargs: parameters specific to the desired fingerprint
     :return: fingerprint instance
     """
+    fp_name = FP_NAME_ALIASES.get(fp_name, fp_name)
     fps: dict[str, type[Fingerprint]] = {}
     # Fingerprint (unlike a leaf subclass) always has subclasses, so
     # derived() always returns a list here.

@@ -175,6 +175,15 @@ class TestGetFpFromName(unittest.TestCase):
         f = fp.get_fp_from_name('Morgan', nBits=128)
         self.assertEqual(f.length, 128)
 
+    def test_synonyms(self):
+        for name in ('RDKit', 'RDKitTopological', 'Topological'):
+            with self.subTest(name=name):
+                self.assertIsInstance(fp.get_fp_from_name(name), fp.RDKitTopologicalFingerprint)
+        for name in ('RDKitPattern', 'Pattern'):
+            with self.subTest(name=name):
+                self.assertIsInstance(fp.get_fp_from_name(name), fp.RDKPatternFingerprint)
+        self.assertEqual(fp.Fingerprint.from_name('Topological', fpSize=512).length, 512)
+
     def test_unknown_name_raises_value_error(self):
         # Regression test: the error message used to be a raw string
         # (r'Fingerprint {fp_name} not available'), so {fp_name} was never

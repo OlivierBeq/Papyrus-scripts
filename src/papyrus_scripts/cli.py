@@ -15,7 +15,7 @@ from typing import Any
 import click
 
 from .download import download_papyrus, remove_papyrus
-from .fingerprint import Fingerprint, get_fp_from_name
+from .fingerprint import FP_NAME_ALIASES, Fingerprint, get_fp_from_name
 from .matchRCSB import get_matches, update_rcsb_data
 from .reader import read_papyrus
 from .subsim_search import FPSubSim2
@@ -505,7 +505,8 @@ def fpsubsim2(indir: str | None, output: str | None, version: tuple[str, ...], i
                 for key, value in inspect.signature(fp_type.__init__).parameters.items()
                 if key != 'self'
             ]
-            fp_name_list.append(f"    {fp_name}")
+            synonyms = [alias for alias, name in FP_NAME_ALIASES.items() if name == fp_name]
+            fp_name_list.append(f"    {fp_name}" + (f" (or {', '.join(synonyms)})" if synonyms else ''))
             if fp_params:
                 fp_parameter_list.append(f"      {fp_name}")
                 fp_parameter_list.extend(
@@ -558,6 +559,7 @@ def fpsubsim2(indir: str | None, output: str | None, version: tuple[str, ...], i
         for fp in fingerprint:
             fp_param_list = fp.split(';')
             fp_name = fp_param_list.pop(0)
+            fp_name = FP_NAME_ALIASES.get(fp_name, fp_name)
             if fp_name not in fp_correct_values:
                 print(f'Fingerprint must be one of {", ".join(fp_correct_values)}')
                 sys.exit()
