@@ -1691,7 +1691,7 @@ class _MappingMixin:
 
         full = _decode_bytes_df(pl.DataFrame({c: data[c] for c in colnames}))
         result = pl.DataFrame({'idnumber': pl.Series(ids, dtype=pl.Int64)}).join(
-            full, on='idnumber', how='left',
+            full, on='idnumber', how='left', maintain_order='left',
         )
         missing = result.filter(pl.col('InChIKey').is_null())
         if missing.height:

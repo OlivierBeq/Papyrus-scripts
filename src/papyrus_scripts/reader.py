@@ -309,7 +309,7 @@ def read_molecular_descriptors(
         )
         for k in available
     ]
-    joined: pl.LazyFrame = reduce(lambda a, b: a.join(b, on=id_col, how='inner'), frames)
+    joined: pl.LazyFrame = reduce(lambda a, b: a.join(b, on=id_col, how='inner', maintain_order='left'), frames)
     return joined if lazy else joined.collect(engine='streaming')
 
 

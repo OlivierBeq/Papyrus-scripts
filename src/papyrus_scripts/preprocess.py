@@ -46,10 +46,11 @@ def _safe_join(
         how: _JoinHow = 'inner',
 ) -> DataOutput:
     """Join *left* and *right*, which must both be a DataFrame or both a LazyFrame."""
+    # Keep left's row order, which polars 2 joins don't by default
     if isinstance(left, pl.LazyFrame) and isinstance(right, pl.LazyFrame):
-        return left.join(right, on=on, how=how)
+        return left.join(right, on=on, how=how, maintain_order='left')
     if isinstance(left, pl.DataFrame) and isinstance(right, pl.DataFrame):
-        return left.join(right, on=on, how=how)
+        return left.join(right, on=on, how=how, maintain_order='left')
     raise TypeError(
         f'left and right must both be pl.DataFrame or both pl.LazyFrame, '
         f'got {type(left).__name__} and {type(right).__name__}.',
