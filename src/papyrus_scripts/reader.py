@@ -13,15 +13,19 @@ from prodec import Descriptor, Transform
 from tqdm.auto import tqdm
 
 from .utils.IO import (
+    PBAR_NCOLS,
     PapyrusVersion,
     _prefer_parquet,
     _set_root_folder,
     convert_xz_to_parquet,
+    data_type_section_default,
     load_data_type_schemas,
     locate_file,
+    notebook_safe_ncols,
     papyrus_version_module,
     process_data_version,
     read_jsonfile,
+    version_file_types,
     widen_indeterminate_notebook_bar,
 )
 from .utils.mol_reader import MolSupplier
@@ -36,28 +40,16 @@ def _scan_tabular(
     filepath: Path,
     total: int | None = None,
     keep_original_files: bool = True,
+    default_dtype: object | None = None,
     **read_kw,
 ) -> pl.LazyFrame:
     """Return a lazy scan of a Papyrus tabular file.
 
-    Scans a pre-converted ``.parquet`` file directly (dtypes are embedded,
-    *read_kw* is unused). A ``.xz`` original with no ``.parquet`` sibling yet
-    (data downloaded before this project converted tabular files, or with
-    ``keep_xz=True``) is converted once, via the same memory-bounded chunked
-    conversion ``download_papyrus`` uses, and the resulting Parquet file is
-    scanned lazily instead - handing Polars the whole decompressed CSV
-    content in memory (the only way to give ``pl.scan_csv`` ``.xz`` data,
-    since it only decompresses ``.gz`` natively) defeats laziness entirely
-    and OOMs on multi-GB Papyrus files. ``.gz``/uncompressed originals are
-    scanned directly since Polars streams those without materialising the
-    whole file first.
+    .xz files are converted to Parquet first.
 
-    :param total: expected row count, forwarded to
-        :func:`~papyrus_scripts.utils.IO.convert_xz_to_parquet`'s progress
-        bar - without it tqdm.notebook shows a placeholder bar stuck at
-        "full" while conversion is still running.
-    :param keep_original_files: if ``False``, delete the ``.xz`` once its
-        ``.parquet`` counterpart is confirmed present
+    :param total: expected row count, for the progress bar
+    :param keep_original_files: if False, delete the .xz once converted
+    :param default_dtype: dtype of columns absent from *schema_overrides*
     """
     if filepath.suffix == '.parquet':
         return pl.scan_parquet(filepath)
@@ -68,6 +60,7 @@ def _scan_tabular(
                 filepath, parquet_path,
                 separator=read_kw.get('separator', '\t'),
                 schema_overrides=read_kw.get('schema_overrides'),
+                default_dtype=default_dtype,
                 null_values=read_kw.get('null_values'),
                 progress=True,
                 total=total,
@@ -75,19 +68,9 @@ def _scan_tabular(
         if not keep_original_files:
             filepath.unlink(missing_ok=True)
         return pl.scan_parquet(parquet_path)
-    # Default quoting (quote_char='"') is deliberately left enabled - some
-    # Papyrus columns (InChI_AuxInfo, doc_id/citation fields) legitimately
-    # hold values with an embedded literal '"' and even a literal newline,
-    # properly RFC4180-quoted by the exporter. Disabling quoting doesn't
-    # avoid a bug, it causes one: it corrupts those specific records by
-    # splitting one logical row into several garbage fragments instead of
-    # reconstructing the single multi-line record correctly.
+    # Keep quoting: some fields hold quoted values with embedded newlines
     return pl.scan_csv(filepath, **read_kw)
 
-
-# ---------------------------------------------------------------------------
-# Type aliases
-# ---------------------------------------------------------------------------
 
 #: A single eager DataFrame or a lazy scan (non-greedy).
 DataOrChunks = pl.DataFrame | pl.LazyFrame
@@ -95,10 +78,6 @@ DataOrChunks = pl.DataFrame | pl.LazyFrame
 #: Anything accepted as a ``version`` argument.
 VersionArg = str | PapyrusVersion
 
-
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
 
 def _resolve_version(
     version: VersionArg,
@@ -109,17 +88,7 @@ def _resolve_version(
     return process_data_version(version=version, root_folder=source_path)
 
 
-# ---------------------------------------------------------------------------
-# Molecular-descriptor helpers
-# ---------------------------------------------------------------------------
-
-#: {key: (pattern_tmpl, schema_key_tmpl, dims)} - *dims* lists which of
-#: {False (2D), True (3D)} Papyrus actually ships for this descriptor type.
-#: mold2/CDDD are 2D-only tools - Papyrus never publishes a 3D variant of
-#: either (confirmed against links.json: only '2D_mold2'/'2D_cddd' exist,
-#: no '3D_mold2'/'3D_cddd') - so desc_type='all' must skip them for
-#: is3d=True instead of unconditionally trying (and failing to find) a file
-#: that structurally never exists for this dataset.
+#: {key: (pattern_tmpl, schema_key_tmpl, available 2D/3D variants)}
 _MOL_DESC_REGISTRY = {
     'mold2':       (r'\d+\.\d+_combined_{dim}D_moldescs_mold2\.tsv.*',             'mold2',              (False,)),
     'mordred':     (r'\d+\.\d+_combined_{dim}D_moldescs_mordred{dim_int}D\.tsv.*', 'mordred_{dim_int}D', (False, True)),
@@ -127,7 +96,36 @@ _MOL_DESC_REGISTRY = {
     'fingerprint': (r'\d+\.\d+_combined_{dim}D_moldescs_{fp}\.tsv.*',              '{fp}',               (False, True)),
 }
 
-_VALID_DESC_TYPES = frozenset(_MOL_DESC_REGISTRY) | {'all'}
+#: Valid desc_type values of read_molecular_descriptors
+MOLECULAR_DESCRIPTOR_TYPES: frozenset[str] = frozenset(_MOL_DESC_REGISTRY) | {'all'}
+
+#: Internal alias
+_VALID_DESC_TYPES = MOLECULAR_DESCRIPTOR_TYPES
+
+
+def validate_molecular_descriptor_type(desc_type: str, is3d: bool | None = None) -> None:
+    """Raise unless :func:`read_molecular_descriptors` can read *desc_type*.
+
+    :param desc_type: the value to check
+    :param is3d: if given, also check this variant exists
+    :raises ValueError: if *desc_type* is invalid
+    """
+    if desc_type not in MOLECULAR_DESCRIPTOR_TYPES:
+        raise ValueError(
+            f'desc_type must be one of {sorted(MOLECULAR_DESCRIPTOR_TYPES)}, '
+            f'got {desc_type!r}',
+        )
+    if is3d is None or desc_type == 'all':
+        return
+    dims = _MOL_DESC_REGISTRY[desc_type][2]
+    if is3d not in dims:
+        shipped = '3D' if is3d else '2D'
+        other   = '2D' if is3d else '3D'
+        raise ValueError(
+            f'Papyrus ships no {shipped} {desc_type} descriptors, only {other} ones. '
+            f"Use is3d={not is3d}, another descriptor, or 'all', which reads "
+            f'whichever apply.',
+        )
 
 
 def _resolve_mol_desc_pattern(key: str, is3d: bool):
@@ -160,19 +158,19 @@ def _read_one_mol_descriptor(
     read_kw: dict = dict(separator='\t')
     if schema:
         read_kw['schema_overrides'] = schema
+    default_dtype = data_type_section_default(schema_key) if schema_key is not None else None
     picked = _prefer_parquet(files)
     # schema_key doubles as the data_size.json key (see download.py's
     # _SIZE_KEY_BY_FTYPE/_SCHEMA_KEY_BY_FTYPE).
     total = sizes.get(schema_key) if schema_key is not None else None
-    data: pl.LazyFrame = _scan_tabular(picked, total=total, keep_original_files=keep_original_files, **read_kw)
+    data: pl.LazyFrame = _scan_tabular(
+        picked, total=total, keep_original_files=keep_original_files,
+        default_dtype=default_dtype, **read_kw,
+    )
     if ids is not None:
         data = data.filter(pl.col(id_col).is_in(ids))
     return data if lazy else data.collect()
 
-
-# ---------------------------------------------------------------------------
-# Public readers
-# ---------------------------------------------------------------------------
 
 def read_papyrus(
     is3d: bool = False,
@@ -188,8 +186,7 @@ def read_papyrus(
     :param version: dataset version to read
     :param plusplus: load the high-quality Papyrus++ subset (default: True)
     :param chunksize: when not ``None``, return a lazy :class:`~polars.LazyFrame`
-        instead of loading everything into memory.  The numeric value is no
-        longer used as a row count — any non-``None`` value enables lazy mode.
+        instead of loading everything into memory; the value itself is ignored.
     :param source_path: root directory for Papyrus data
     :param keep_original_files: keep the ``.tsv.xz`` original after conversion
     :raises ValueError: if the 3D Papyrus++ combination is requested
@@ -212,6 +209,7 @@ def read_papyrus(
     data      = _scan_tabular(
         picked, total=total, keep_original_files=keep_original_files,
         separator='\t', schema_overrides=schema,
+        default_dtype=data_type_section_default('papyrus'),
     )
     return data if chunksize is not None else data.collect()
 
@@ -273,11 +271,8 @@ def read_molecular_descriptors(
     :param keep_original_files: keep each ``.tsv.xz`` original after conversion
     :raises ValueError: if *desc_type* is not recognised
     """
-    if desc_type not in _VALID_DESC_TYPES:
-        raise ValueError(
-            f'desc_type must be one of {sorted(_VALID_DESC_TYPES)}, '
-            f'got {desc_type!r}',
-        )
+    # Name only: a missing variant raises FileNotFoundError below
+    validate_molecular_descriptor_type(desc_type)
 
     if desc_type == 'all' and ids is None:
         warnings.warn(
@@ -314,8 +309,66 @@ def read_molecular_descriptors(
         )
         for k in available
     ]
-    joined: pl.LazyFrame = reduce(lambda a, b: a.join(b, on=id_col, how='inner'), frames)
+    joined: pl.LazyFrame = reduce(lambda a, b: a.join(b, on=id_col, how='inner', maintain_order='left'), frames)
     return joined if lazy else joined.collect(engine='streaming')
+
+
+#: {name: (filename pattern, data_types.json key, links.json file type)}
+_PROT_DESC_REGISTRY: dict[str, tuple[str, str, str]] = {
+    'unirep': (
+        r'(?:\d+\.\d+_combined_prot_embeddings_unirep\.tsv.*)'
+        r'|(?:\d+\.\d+_combined_protdescs_unirep\.tsv.*)',
+        'unirep', 'proteins_unirep',
+    ),
+    'prodec': (
+        r'\d+\.\d+_combined_protdescs_ProDEC\.tsv.*',
+        'prodec', 'proteins_prodec',
+    ),
+}
+
+#: Valid desc_type names of read_protein_descriptors
+PROTEIN_DESCRIPTOR_TYPES: frozenset[str] = frozenset(_PROT_DESC_REGISTRY) | {'custom'}
+
+
+def _release_ships_protein_descriptor(desc_type: str, version: VersionArg) -> bool:
+    """Return whether a release ships *desc_type*'s file (True if unknown)."""
+    _pattern, _key, ftype = _PROT_DESC_REGISTRY[desc_type]
+    if not isinstance(version, (str, PapyrusVersion)):
+        return True
+    try:
+        shipped = version_file_types(version)
+    except ValueError:  # unresolvable version
+        return True
+    return shipped is None or ftype in shipped
+
+
+def validate_protein_descriptor_type(
+        desc_type: str | Descriptor | Transform,
+        version: VersionArg | None = None,
+) -> None:
+    """Raise unless :func:`read_protein_descriptors` can read *desc_type*.
+
+    :param desc_type: the value to check
+    :param version: if given, also check the release ships it
+    :raises ValueError: if *desc_type* is invalid
+    """
+    if isinstance(desc_type, (Descriptor, Transform)):
+        return
+    if not isinstance(desc_type, str) or desc_type not in PROTEIN_DESCRIPTOR_TYPES:
+        raise ValueError(
+            f'desc_type must be one of {sorted(PROTEIN_DESCRIPTOR_TYPES)}, or a ProDEC '
+            f'Descriptor/Transform, got {desc_type!r}.',
+        )
+    if (
+        version is not None
+        and desc_type in _PROT_DESC_REGISTRY
+        and not _release_ships_protein_descriptor(desc_type, version)
+    ):
+        raise ValueError(
+            f'Papyrus version {version} ships no {desc_type} protein descriptors. '
+            f'Use a version that does, or pass a ProDEC Descriptor/Transform to '
+            f'compute descriptors from the sequences instead.',
+        )
 
 
 def read_protein_descriptors(
@@ -330,7 +383,9 @@ def read_protein_descriptors(
 ) -> pl.DataFrame:
     """Read protein descriptors.
 
-    :param desc_type: ``'unirep'``, ``'custom'``, or a ProDEC
+    Precomputed ProDEC descriptors exist from Papyrus 2022.11 on.
+
+    :param desc_type: ``'unirep'``, ``'prodec'``, ``'custom'``, or a ProDEC
         :class:`~prodec.Descriptor` / :class:`~prodec.Transform`
     :param version: dataset version to read (ignored for ``'custom'``)
     :param chunksize: currently has no effect; the returned DataFrame is
@@ -342,7 +397,10 @@ def read_protein_descriptors(
     :param keep_original_files: keep ``.tsv.xz`` original(s) after conversion;
         ignored for ``desc_type='custom'``
     :param kwargs: extra keyword arguments forwarded to ProDEC ``pandas_get``
+    :raises ValueError: if *desc_type* is invalid for the release
     """
+    # The release is checked once resolved
+    validate_protein_descriptor_type(desc_type)
     if desc_type == 'custom':
         if source_path is None or not Path(source_path).is_file():
             raise ValueError(
@@ -379,26 +437,25 @@ def read_protein_descriptors(
         )
         return pl.from_pandas(descriptors.rename(columns={'ID': 'target_id'}))
 
-    if desc_type == 'unirep':
+    if desc_type in _PROT_DESC_REGISTRY:
+        pattern, key, _ftype = _PROT_DESC_REGISTRY[desc_type]
         pv         = _resolve_version(version, source_path)
+        validate_protein_descriptor_type(desc_type, version=pv)
         source_mod = papyrus_version_module(pv, root_folder=source_path)
         schemas    = load_data_type_schemas(source_mod)
-        unirep_files = locate_file(
-            source_mod.join('descriptors'),
-            r'(?:\d+\.\d+_combined_prot_embeddings_unirep\.tsv.*)'
-            r'|(?:\d+\.\d+_combined_protdescs_unirep\.tsv.*)',
-        )
-        return _read_unirep(
-            _prefer_parquet(unirep_files),
-            schema=schemas.get('unirep', {}),
+        files      = locate_file(source_mod.join('descriptors'), pattern)
+        return _read_protein_descriptor_file(
+            _prefer_parquet(files),
+            schema=schemas.get(key, {}),
             ids=ids,
-            total=_data_sizes(source_mod).get('unirep'),
+            total=_data_sizes(source_mod).get(key),
             keep_original_files=keep_original_files,
+            section=key,
         )
 
-    raise ValueError(
-        f'desc_type must be "unirep", "custom", or a ProDEC Descriptor/Transform, '
-        f'got {desc_type!r}',
+    # Unreachable
+    raise ValueError(  # pragma: no cover
+        f'No reader for protein descriptor type {desc_type!r}',
     )
 
 
@@ -440,17 +497,6 @@ def read_molecular_structures(
     return _read_structures_chunked(sd_file, chunksize, ids, id_col, verbose)
 
 
-# ---------------------------------------------------------------------------
-# Local availability checks
-# ---------------------------------------------------------------------------
-#
-# Cheap, network-free, read-free checks of whether the file(s) a reader
-# above would need are already on disk - used by oop.py's _PapyrusSource to
-# decide whether a download is needed at all before committing to one
-# combined download_papyrus() call for everything a filter chain ends up
-# requesting (bioactivity/proteins plus any descriptors/structures), instead
-# of one download cycle per file type as each is first touched.
-
 def molecular_descriptors_available(
     desc_type: str,
     is3d: bool = False,
@@ -469,11 +515,7 @@ def molecular_descriptors_available(
     :param source_path: root directory for Papyrus data
     :raises ValueError: if *desc_type* is not recognised
     """
-    if desc_type not in _VALID_DESC_TYPES:
-        raise ValueError(
-            f'desc_type must be one of {sorted(_VALID_DESC_TYPES)}, '
-            f'got {desc_type!r}',
-        )
+    validate_molecular_descriptor_type(desc_type)
 
     pv         = _resolve_version(version, source_path)
     source_mod = papyrus_version_module(pv, root_folder=source_path)
@@ -520,10 +562,6 @@ def molecular_structures_available(
         return False
 
 
-# ---------------------------------------------------------------------------
-# Internal structure readers
-# ---------------------------------------------------------------------------
-
 def _read_structures_full(
     sd_file: str | Path,
     ids: list[str] | None,
@@ -553,7 +591,9 @@ def _read_structures_chunked(
     if not isinstance(chunksize, int) or chunksize < 1:
         raise ValueError('chunksize must be a positive integer.')
 
-    pbar = tqdm(desc='Loading molecular structures') if verbose else None
+    pbar = tqdm(
+        desc='Loading molecular structures', ncols=notebook_safe_ncols(PBAR_NCOLS),
+    ) if verbose else None
     if pbar is not None:
         widen_indeterminate_notebook_bar(pbar)
     rows: list = []
@@ -579,20 +619,19 @@ def _read_structures_chunked(
             pbar.close()
 
 
-# ---------------------------------------------------------------------------
-# Internal protein-descriptor readers
-# ---------------------------------------------------------------------------
-
-def _read_unirep(
+def _read_protein_descriptor_file(
     filepath: str | Path,
     schema: dict,
     ids: list[str] | None,
     total: int | None = None,
     keep_original_files: bool = True,
+    section: str = 'unirep',
 ) -> pl.DataFrame:
+    """Read a precomputed protein-descriptor file."""
     df = _scan_tabular(
         Path(filepath), total=total, keep_original_files=keep_original_files,
         separator='\t', schema_overrides=schema,
+        default_dtype=data_type_section_default(section),
     ).collect()
     if 'TARGET_NAME' in df.columns:
         df = df.rename({'TARGET_NAME': 'target_id'})

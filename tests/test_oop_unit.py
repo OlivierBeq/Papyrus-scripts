@@ -8,7 +8,11 @@ pl.DataFrame via PapyrusDataset._from_data(), to exercise PapyrusDataFilter
 without any network access.
 """
 
+import contextlib
 import inspect
+import io
+import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,10 +20,14 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import polars as pl
+import prodec
+from tqdm.auto import tqdm
 
 from src.papyrus_scripts import oop as oop_mod
-from src.papyrus_scripts.fingerprint import MorganFingerprint
+from src.papyrus_scripts import subsim_search
+from src.papyrus_scripts.fingerprint import AtomPairFingerprint, MorganFingerprint
 from src.papyrus_scripts.oop import (
+    FPSubSim2Engine,
     PapyrusDataset,
     PapyrusDescriptorSet,
     PapyrusMoleculeSet,
@@ -457,8 +465,12 @@ class TestPapyrusDatasetKeepOriginalFiles(unittest.TestCase):
             dataset.papyrus_params['keep_original_files'] = True
             engine = dataset._fpsubsim2
             engine.path = '/nonexistent_xyz/file.h5'
-            engine.fpsubsim2.create_from_papyrus.side_effect = [FileNotFoundError, None]
-            with patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download:
+            with (
+                # Missing structures are downloaded before the build.
+                patch('src.papyrus_scripts.oop.reader.molecular_structures_available',
+                      return_value=False),
+                patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            ):
                 engine._ensure_loaded()
             self.assertEqual(mock_download.call_args.kwargs['keep_xz'], True)
 
@@ -1320,6 +1332,226 @@ class TestFPSubSim2EngineDirectMethods(unittest.TestCase):
         self.assertIsInstance(mock_keep.call_args.kwargs['fingerprint'], MorganFingerprint)
 
 
+class TestSimilaritySearchOffersToAddAMissingFingerprint(unittest.TestCase):
+    #: made-up disk and estimate; only their proportions matter
+    DISK = 500 * 1024 ** 3
+    PEAK = 2 * 1024 ** 3
+    ADDED = 300 * 1024 ** 2
+
+    def _leave_free(self, fraction: float) -> None:
+        """Leave *fraction* of the disk free after the peak."""
+        self.free = self.PEAK + int(fraction * self.DISK)
+
+    def setUp(self):
+        fpsubsim2_class_patch = patch('src.papyrus_scripts.oop.subsim_search.FPSubSim2')
+        fpsubsim2_class_patch.start()
+        self.addCleanup(fpsubsim2_class_patch.stop)
+        self.dataset = make_dataset()
+        self.dataset.papyrus_params['version'] = IO.PapyrusVersion('2022.04.2')
+        self.engine = self.dataset._fpsubsim2
+
+        tmp = tempfile.NamedTemporaryFile(suffix='.h5', delete=False)
+        tmp.close()
+        self.addCleanup(Path(tmp.name).unlink, missing_ok=True)
+        self.engine.path = tmp.name  # an existing database
+
+        self.morgan = MorganFingerprint()
+        self.atom_pair = AtomPairFingerprint()
+        db = self.engine.fpsubsim2
+        db.available_fingerprints = {repr(self.morgan): self.morgan}
+        db.fingerprint_disk_usage.return_value = subsim_search.FingerprintDiskUsage(
+            added=self.ADDED, peak=self.PEAK,
+        )
+        # Well above the 10% margin by default
+        self._leave_free(0.50)
+        disk = patch(
+            'src.papyrus_scripts.utils.IO.shutil.disk_usage',
+            side_effect=lambda folder: shutil._ntuple_diskusage(
+                self.DISK, self.DISK - self.free, self.free),
+        )
+        disk.start()
+        self.addCleanup(disk.stop)
+        self.structures = patch(
+            'src.papyrus_scripts.oop.subsim_search.papyrus_structures_file',
+            return_value=(Path('structures.sd.parquet'), 1234),
+        )
+        self.structures.start()
+        self.addCleanup(self.structures.stop)
+        ensure = patch.object(type(self.engine), '_ensure_structures')
+        self.ensure_structures = ensure.start()
+        self.addCleanup(ensure.stop)
+
+    def _search(self, answer, method='keep_similar_molecules', fp=None, **kwargs):
+        """Run *method* with *answer* typed at the prompt; return (stdout, input mock)."""
+        stdout = io.StringIO()
+        if isinstance(answer, str):
+            input_mock = MagicMock(return_value=answer)
+        else:  # an exception, raised instead of an answer
+            input_mock = MagicMock(side_effect=answer)
+        with (
+            patch('builtins.input', input_mock),
+            patch(f'src.papyrus_scripts.oop.preprocess.{method.replace("_molecules", "")}',
+                  return_value=pl.DataFrame()) as target,
+            contextlib.redirect_stdout(stdout),
+        ):
+            getattr(self.dataset, method)('c1ccccc1', fp=fp or self.atom_pair, **kwargs)
+        # force never reaches preprocess.py
+        self.assertNotIn('force', target.call_args.kwargs)
+        return stdout.getvalue(), input_mock
+
+    def _search_refused(self, answer, **kwargs):
+        """Like _search, expecting a refusal; return (message, stdout, input mock)."""
+        stdout = io.StringIO()
+        input_mock = MagicMock(return_value=answer)
+        with patch('builtins.input', input_mock), contextlib.redirect_stdout(stdout), \
+                self.assertRaises(ValueError) as caught:
+            self.dataset.keep_similar_molecules('c1ccccc1', fp=self.atom_pair, **kwargs)
+        self.engine.fpsubsim2.add_fingerprint.assert_not_called()
+        return str(caught.exception), stdout.getvalue(), input_mock
+
+    def test_approval_adds_the_fingerprint_from_the_structure_file(self):
+        out, asked = self._search('Y')
+        asked.assert_called_once()
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once_with(
+            self.atom_pair, Path('structures.sd.parquet'), progress=True, total=1234,
+        )
+        self.ensure_structures.assert_called_once()  # downloaded first if missing
+
+    def test_lowercase_and_spelled_out_answers_count(self):
+        for answer in ('y', ' yes ', 'Yes'):
+            with self.subTest(answer=answer):
+                self.engine.fpsubsim2.add_fingerprint.reset_mock()
+                self._search(answer)
+                self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_the_prompt_states_the_disk_space(self):
+        out, _ = self._search('Y')
+        self.assertIn('AtomPair', out)
+        size = tqdm.format_sizeof  # what the banner formats with
+        self.assertIn(f'Available: {size(self.free)}B', out)
+        self.assertIn(f'Required:  up to {size(self.PEAK)}B', out)
+        self.assertIn(f'Remaining: {size(self.free - self.PEAK)}B', out)
+        self.assertIn(f'Database:  grows by up to {size(self.ADDED)}B', out)
+        self.assertNotIn('safety margin', out)
+
+    def test_refusing_raises_what_was_raised_before(self):
+        for answer in ('N', 'n', '', 'maybe'):
+            with self.subTest(answer=answer), self.assertRaises(ValueError) as caught:
+                self._search(answer)
+            message = str(caught.exception)
+            self.assertIn("FPSubSim2 database does not contain fingerprint 'AtomPair'", message)
+            self.assertIn(f"Available: [{repr(self.morgan)!r}]", message)  # no np.str_(...)
+            self.assertIn('declined', message)
+        self.engine.fpsubsim2.add_fingerprint.assert_not_called()
+
+    def test_no_one_to_ask_counts_as_refusing(self):
+        with self.assertRaises(ValueError) as caught:
+            self._search(EOFError)
+        self.assertIn('declined', str(caught.exception))
+        self.engine.fpsubsim2.add_fingerprint.assert_not_called()
+
+    def test_dissimilar_search_asks_too(self):
+        _, asked = self._search('Y', method='keep_dissimilar_molecules')
+        asked.assert_called_once()
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_a_fingerprint_the_database_has_is_not_asked_about(self):
+        _, asked = self._search('Y', fp=self.morgan)
+        asked.assert_not_called()
+        self.engine.fpsubsim2.add_fingerprint.assert_not_called()
+
+    def test_the_question_comes_when_the_filter_is_called_not_at_aggregate(self):
+        with patch('builtins.input', return_value='N'), self.assertRaises(ValueError), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.dataset.keep_similar_molecules('c1ccccc1', fp=self.atom_pair)
+
+    def test_low_disk_space_is_warned_about_in_the_one_question(self):
+        self._leave_free(0.09)  # under the default 10% margin
+        out, asked = self._search('Y')
+        self.assertIn('10% of disk space kept free as a safety margin', out)
+        asked.assert_called_once()  # not a second question about the disk
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_without_room_for_it_nothing_is_asked(self):
+        self.free = self.PEAK // 2  # not even room for the peak
+        for force in (False, True):
+            with self.subTest(force=force):
+                message, _, asked = self._search_refused('Y', force=force)
+                self.assertIn('not enough disk space', message)
+                asked.assert_not_called()
+
+    def test_force_adds_without_asking(self):
+        out, asked = self._search('N', force=True)  # 'N' would refuse, were it asked
+        asked.assert_not_called()
+        self.assertEqual(out, '')
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_force_works_for_dissimilar_search_too(self):
+        _, asked = self._search('N', method='keep_dissimilar_molecules', force=True)
+        asked.assert_not_called()
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_force_is_keyword_only_on_the_engine_and_defaults_to_asking(self):
+        params = inspect.signature(FPSubSim2Engine.keep_similar_molecules).parameters
+        self.assertEqual(params['force'].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIs(params['force'].default, False)
+        self.assertIs(inspect.signature(PapyrusDataset.keep_similar_molecules).parameters['force'].default, False)
+
+    def test_force_still_respects_the_disk_margin_like_a_download(self):
+        self._leave_free(0.09)
+        out, asked = self._search('Y', force=True)
+        asked.assert_called_once_with('Add it anyway (Y/N): ')
+        self.assertIn('Low disk space', out)
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_force_below_the_margin_can_still_be_declined(self):
+        self._leave_free(0.09)
+        message, _, _ = self._search_refused('N', force=True)
+        self.assertIn("does not contain fingerprint 'AtomPair'", message)
+        self.assertIn('10% disk margin', message)
+
+    def test_the_datasets_own_disk_margin_is_used(self):
+        self._leave_free(0.07)  # under 10% (the default), above 5%
+        self.dataset.papyrus_params['disk_margin'] = 0.05
+        out, asked = self._search('N', force=True)
+        asked.assert_not_called()
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_a_stricter_disk_margin_asks_sooner(self):
+        self._leave_free(0.20)  # respects 10%, not 25%
+        self.dataset.papyrus_params['disk_margin'] = 0.25
+        out, asked = self._search('Y', force=True)
+        asked.assert_called_once_with('Add it anyway (Y/N): ')
+        self.assertIn('25%', out)
+
+    def test_a_zero_disk_margin_never_asks_about_the_disk(self):
+        self._leave_free(0.001)  # next to nothing, but room for the peak
+        self.dataset.papyrus_params['disk_margin'] = 0.0
+        _, asked = self._search('N', force=True)
+        asked.assert_not_called()
+        self.engine.fpsubsim2.add_fingerprint.assert_called_once()
+
+    def test_the_constructor_hands_its_disk_margin_to_the_search(self):
+        with patch('src.papyrus_scripts.oop._PapyrusSource'):
+            dataset = PapyrusDataset(version='2022.04.2', disk_margin=0.0)
+        engine = dataset._fpsubsim2
+        self.assertEqual(engine.papyrus_params['disk_margin'], 0.0)
+        # and on to filtered datasets
+        filtered = dataset.keep_quality('high')
+        self.assertEqual(filtered._fpsubsim2.papyrus_params['disk_margin'], 0.0)
+
+    def test_a_new_database_is_built_with_the_fingerprint_asked_for(self):
+        Path(self.engine.path).unlink()
+        with patch('src.papyrus_scripts.oop.reader.molecular_structures_available', return_value=True):
+            self.engine.fpsubsim2.available_fingerprints = {
+                repr(self.morgan): self.morgan, repr(self.atom_pair): self.atom_pair,
+            }
+            _, asked = self._search('Y')
+        built_with = self.engine.fpsubsim2.create_from_papyrus.call_args.kwargs['fingerprint']
+        self.assertEqual({repr(f) for f in built_with}, {repr(self.morgan), repr(self.atom_pair)})
+        asked.assert_not_called()
+
+
 class TestPapyrusMoleculeSetExtras(unittest.TestCase):
 
     def test_aggregate_chunked_path(self):
@@ -1450,6 +1682,248 @@ class TestPapyrusProteinSetAndPDBProteinSet(unittest.TestCase):
         with patch('src.papyrus_scripts.oop.preprocess.consume_chunks', return_value=expected) as mock_consume:
             self.assertIs(pset.aggregate(), expected)
         self.assertIsNone(mock_consume.call_args.kwargs['total'])  # num_rows None -> _num_chunks None
+
+
+class TestProteinDescriptorsDoNotLoopOnABadType(unittest.TestCase):
+
+    def _protein_set(self):
+        params = dict(
+            version=IO.PapyrusVersion(version='2024.09.2'), is3d=False, plusplus=True,
+            chunksize=None, source_path=None, download_progress=False,
+            keep_original_files=False, disk_margin=0.10,
+        )
+        return PapyrusProteinSet(
+            pl.DataFrame({'target_id': ['P1']}), params, num_proteins=1,
+        )
+
+    def test_unknown_descriptor_raises_without_downloading_anything(self):
+        with patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download:
+            with self.assertRaises(ValueError) as ctx:
+                self._protein_set().protein_descriptors('propdec')
+        mock_download.assert_not_called()
+        self.assertIn('propdec', str(ctx.exception))
+
+    def test_a_prodec_descriptor_object_needs_no_download(self):
+        # Computed from the sequences
+        expected = pl.DataFrame({'target_id': ['P1'], 'BLOSUM1': [0.5]})
+        with (
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            patch('src.papyrus_scripts.oop.reader.read_protein_descriptors',
+                  return_value=expected),
+        ):
+            result = self._protein_set().protein_descriptors(MagicMock(spec=prodec.Descriptor))
+        self.assertIs(result, expected)
+        mock_download.assert_not_called()
+
+    def test_a_missing_file_is_downloaded_once_and_the_error_then_propagates(self):
+        with (
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            patch('src.papyrus_scripts.oop.reader.read_protein_descriptors',
+                  side_effect=FileNotFoundError('no unirep file')) as mock_read,
+        ):
+            with self.assertRaises(FileNotFoundError):
+                self._protein_set().protein_descriptors('unirep')
+        self.assertEqual(mock_download.call_count, 1)
+        self.assertEqual(mock_read.call_count, 2)
+
+    def test_a_download_that_fixes_the_read_returns_the_descriptors(self):
+        expected = pl.DataFrame({'target_id': ['P1'], 'UniRep_1': [0.5]})
+        with (
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            patch('src.papyrus_scripts.oop.reader.read_protein_descriptors',
+                  side_effect=[FileNotFoundError('not yet'), expected]),
+        ):
+            result = self._protein_set().protein_descriptors('unirep')
+        self.assertIs(result, expected)
+        self.assertEqual(mock_download.call_count, 1)
+
+    def test_a_readable_descriptor_is_not_downloaded_at_all(self):
+        expected = pl.DataFrame({'target_id': ['P1'], 'UniRep_1': [0.5]})
+        with (
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            patch('src.papyrus_scripts.oop.reader.read_protein_descriptors',
+                  return_value=expected),
+        ):
+            result = self._protein_set().protein_descriptors('unirep')
+        self.assertIs(result, expected)
+        mock_download.assert_not_called()
+
+
+class TestFpSubSim2BuildDoesNotDownloadOnItsOwnErrors(unittest.TestCase):
+    """A failing build raises without downloading or rebuilding."""
+
+    def _engine(self):
+        engine = FPSubSim2Engine.__new__(FPSubSim2Engine)
+        engine.papyrus_params = dict(
+            version=IO.PapyrusVersion(version='2024.09.2'), is3d=False,
+            source_path=None, download_progress=False, keep_original_files=False,
+            disk_margin=0.10,
+        )
+        engine.fp = MorganFingerprint()
+        engine.path = Path('nonexistent_fpsubsim2.h5')
+        engine.progress = False
+        engine.fpsubsim2 = MagicMock()
+        return engine
+
+    def test_a_failing_build_is_reported_as_itself(self):
+        engine = self._engine()
+        engine.fpsubsim2.create_from_papyrus.side_effect = PermissionError('held open')
+        with (
+            patch('src.papyrus_scripts.oop.reader.molecular_structures_available',
+                  return_value=True),
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+        ):
+            with self.assertRaises(PermissionError):
+                engine.create_fp_subsim_search()
+        mock_download.assert_not_called()
+        self.assertEqual(engine.fpsubsim2.create_from_papyrus.call_count, 1)
+
+    def test_missing_structures_are_downloaded_before_building(self):
+        engine = self._engine()
+        with (
+            patch('src.papyrus_scripts.oop.reader.molecular_structures_available',
+                  return_value=False),
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+        ):
+            engine.create_fp_subsim_search()
+        mock_download.assert_called_once()
+        self.assertTrue(mock_download.call_args.kwargs['structures'])
+        self.assertEqual(engine.fpsubsim2.create_from_papyrus.call_count, 1)
+
+    def test_present_structures_are_not_downloaded_again(self):
+        engine = self._engine()
+        with (
+            patch('src.papyrus_scripts.oop.reader.molecular_structures_available',
+                  return_value=True),
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+        ):
+            engine.create_fp_subsim_search()
+        mock_download.assert_not_called()
+        engine.fpsubsim2.create_from_papyrus.assert_called_once()
+
+
+class TestProteinDescriptorsPerVersion(unittest.TestCase):
+    """ProDEC descriptors only exist from 2022.11 on."""
+
+    def _protein_set(self, version):
+        params = dict(
+            version=IO.PapyrusVersion(version=version), is3d=False, plusplus=True,
+            chunksize=None, source_path=None, download_progress=False,
+            keep_original_files=False, disk_margin=0.10,
+        )
+        return PapyrusProteinSet(
+            pl.DataFrame({'target_id': ['P1']}), params, num_proteins=1,
+        )
+
+    def test_prodec_on_a_release_without_it_raises_without_downloading(self):
+        with patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download:
+            with self.assertRaises(ValueError) as ctx:
+                self._protein_set('2022.04.2').protein_descriptors('prodec')
+        mock_download.assert_not_called()
+        self.assertIn('2022.04.2', str(ctx.exception))
+
+    def test_prodec_on_a_release_with_it_is_read(self):
+        expected = pl.DataFrame({'target_id': ['P1'], 'ProDEC_1': [1.5]})
+        with (
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            patch('src.papyrus_scripts.oop.reader.read_protein_descriptors',
+                  return_value=expected) as mock_read,
+        ):
+            result = self._protein_set('2024.09.2').protein_descriptors('prodec')
+        self.assertIs(result, expected)
+        mock_download.assert_not_called()
+        self.assertEqual(mock_read.call_args.kwargs['desc_type'], 'prodec')
+
+    def test_prodec_is_downloaded_once_when_the_release_has_it_but_the_file_is_missing(self):
+        expected = pl.DataFrame({'target_id': ['P1'], 'ProDEC_1': [1.5]})
+        with (
+            patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download,
+            patch('src.papyrus_scripts.oop.reader.read_protein_descriptors',
+                  side_effect=[FileNotFoundError('not yet'), expected]),
+        ):
+            result = self._protein_set('2022.11.1').protein_descriptors('prodec')
+        self.assertIs(result, expected)
+        self.assertEqual(mock_download.call_count, 1)
+        self.assertEqual(mock_download.call_args.kwargs['descriptors'], 'prodec')
+
+
+class TestMolecularDescriptorTypeIsCheckedUpFront(unittest.TestCase):
+
+    @staticmethod
+    def _dataset(is3d):
+        dataset = make_dataset()
+        dataset.papyrus_params['is3d'] = is3d
+        return dataset
+
+    def test_unknown_descriptor_name_is_refused_at_construction(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._dataset(False).molecular_descriptors('mold3')
+        self.assertIn('mold3', str(ctx.exception))
+
+    def test_two_dimensional_only_descriptor_is_refused_for_a_3d_dataset(self):
+        # Papyrus ships mold2 and CDDD for the 2D set only.
+        for desc_type in ('mold2', 'cddd'):
+            with self.subTest(desc_type=desc_type):
+                with patch('src.papyrus_scripts.oop.download.download_papyrus') as mock_download:
+                    with self.assertRaises(ValueError) as ctx:
+                        self._dataset(True).molecular_descriptors(desc_type)
+                mock_download.assert_not_called()
+                self.assertIn(desc_type, str(ctx.exception))
+
+    def test_the_same_descriptor_is_accepted_for_a_2d_dataset(self):
+        for desc_type in ('mold2', 'cddd', 'mordred', 'fingerprint', 'all'):
+            with self.subTest(desc_type=desc_type):
+                self.assertIsNotNone(self._dataset(False).molecular_descriptors(desc_type))
+
+    def test_all_is_accepted_in_3d_since_it_reads_whichever_apply(self):
+        self.assertIsNotNone(self._dataset(True).molecular_descriptors('all'))
+
+    def test_descriptors_shipped_in_both_dimensions_are_accepted_in_3d(self):
+        for desc_type in ('mordred', 'fingerprint'):
+            with self.subTest(desc_type=desc_type):
+                self.assertIsNotNone(self._dataset(True).molecular_descriptors(desc_type))
+
+
+class TestPapyrusDatasetVersions(unittest.TestCase):
+    """versions() maps each version to whether it is downloaded."""
+
+    @staticmethod
+    def _versions(links, downloaded, **kwargs):
+        """Run PapyrusDataset.versions() against a fake links.json/versions.json."""
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'papyrus').mkdir()
+            with open(Path(d) / 'papyrus' / 'versions.json', 'w') as fh:
+                json.dump(downloaded, fh)
+            with patch('src.papyrus_scripts.utils.IO.get_papyrus_links',
+                       return_value={key: {} for key in links}):
+                return PapyrusDataset.versions(source_path=d, **kwargs)
+
+    def test_downloaded_versions_are_true_others_false(self):
+        result = self._versions(['2022.04.2', '2022.08.3'], ['2022.04.2'])
+        self.assertEqual(result, {'2022.04.2': True, '2022.08.3': False})
+
+    def test_keys_are_canonical_and_sorted_oldest_first(self):
+        # '05.4' and '2022.04.2' must collapse into one entry
+        result = self._versions(['2022.11.4', '05.4', '2022.04.2'], [])
+        self.assertEqual(list(result), ['2022.04.2', '2022.11.4'])
+
+    def test_version_only_available_locally_is_listed(self):
+        result = self._versions(['2022.08.3'], ['2022.04.2'])
+        self.assertEqual(result, {'2022.04.2': True, '2022.08.3': False})
+
+    def test_unresolvable_online_version_is_skipped(self):
+        result = self._versions(['2022.04.2', '9999.99.1'], [])
+        self.assertEqual(result, {'2022.04.2': False})
+
+    def test_offline_flag_is_forwarded(self):
+        with patch('src.papyrus_scripts.utils.IO.get_papyrus_links', return_value={}) as mock_links:
+            PapyrusDataset.versions(offline=True)
+        self.assertTrue(mock_links.call_args.kwargs['offline'])
+
+    def test_unreadable_metadata_yields_empty_mapping(self):
+        with patch('src.papyrus_scripts.utils.IO.get_papyrus_links', side_effect=OSError), \
+             patch('src.papyrus_scripts.utils.IO.get_downloaded_versions', side_effect=OSError):
+            self.assertEqual(PapyrusDataset.versions(), {})
 
 
 if __name__ == '__main__':

@@ -40,6 +40,7 @@ dependencies = [
     "pandas",
     "polars",
     "pyarrow",
+    "xz-to-parquet",
     "rdkit",
     "requests",
     "fake-useragent",
@@ -82,6 +83,9 @@ simgpu = [
 all = [
     "papyrus_scripts[dnn,simgpu]"
 ]
+
+[tool.pytest.ini_options]
+markers = ["slices: needs the Papyrus test slices, downloaded once"]
 
 [tool.coverage.run]
 source = ["src/papyrus_scripts"]

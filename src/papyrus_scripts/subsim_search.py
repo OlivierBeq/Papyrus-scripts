@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import multiprocessing
 import multiprocessing.synchronize
 import queue
+import shutil
 import warnings
 from abc import ABC
 from collections import defaultdict
@@ -16,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from types import ModuleType
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
 
 import numpy as np
 import polars as pl
@@ -74,7 +76,18 @@ except ImportError:
     class FPSim2CudaEngine:  # type: ignore[no-redef]
         """Stub for FPSim2.FPSim2Cuda.FPSim2CudaEngine when cupy is absent."""
 
-from .utils.IO import PapyrusVersion, _prefer_parquet, _set_root_folder, get_num_rows_in_file, locate_file
+from .utils.IO import (
+    PBAR_NCOLS,
+    PapyrusVersion,
+    _prefer_parquet,
+    _set_root_folder,
+    get_num_rows_in_file,
+    locate_file,
+    notebook_safe_ncols,
+    rearm_python_interrupt,
+    replace_with_retry,
+    watch_for_interrupt,
+)
 from .utils.mol_reader import MolSupplier
 
 # find_spec detects cupy without importing it; the actual import is
@@ -82,12 +95,7 @@ from .utils.mol_reader import MolSupplier
 HAS_CUPY = importlib.util.find_spec('cupy') is not None
 cupy: ModuleType | None = None  # set by _ensure_cupy() on first use
 
-# ---------------------------------------------------------------------------
-# Parallel-pipeline tuning constants
-# ---------------------------------------------------------------------------
-# Queues are bounded so a full queue blocks put() naturally - Queue.qsize()
-# isn't portable (raises NotImplementedError on macOS).
-
+# Bounded queues block put() when full; Queue.qsize() isn't portable
 READER_BATCH_SIZE = 256
 """Molecules per reader->worker queue message."""
 
@@ -114,9 +122,6 @@ and only a modest size increase, but is too small to judge the prescreen's
 false-positive tradeoff at real scale - kept at the default pending
 re-validation on a realistically sized dataset."""
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
 
 def _check_optional_deps() -> None:
     """Raise :exc:`ImportError` when *tables* or *FPSim2* are unavailable."""
@@ -176,10 +181,7 @@ def _validate_fingerprints(
     :raises ValueError: if any element is not a :class:`~fingerprint.Fingerprint`
     """
     if fingerprint is None:
-        # Fingerprint (unlike a leaf subclass) always has subclasses, so
-        # derived() always returns a list here. Every concrete subclass
-        # overrides __init__ with its own no-argument signature; mypy only
-        # sees the abstract base's.
+        # derived() returns a list here; mypy misses subclasses' no-arg __init__
         return [fp() for fp in Fingerprint.derived()]  # type: ignore[union-attr,call-arg]
     if not isinstance(fingerprint, list):
         fingerprint = [fingerprint]
@@ -201,6 +203,46 @@ def _shard_for_mol_id(mol_id: int, n_shards: int) -> int:
     and partitions stay disjoint.
     """
     return mol_id % n_shards
+
+
+def papyrus_structures_file(
+        version: PapyrusVersion,
+        is3d: bool,
+        root_folder: str | Path | None = None,
+) -> tuple[Path, int | None]:
+    """Locate the structure file a Papyrus FPSubSim2 database is built from.
+
+    :param version: the downloaded Papyrus version
+    :param is3d: the 3D (stereo) file rather than the 2D one
+    :param root_folder: Papyrus data root (default: pystow's home directory)
+    :returns: the file and its molecule count
+    :raises FileNotFoundError: if the structure file is not downloaded
+    """
+    _set_root_folder(root_folder)
+    structure_dir = pystow.join('papyrus', version.pystow_path_key, 'structures')
+    filenames = locate_file(
+        structure_dir,
+        rf'\d+\.\d+_combined_{3 if is3d else 2}D_set_'
+        rf'with{"out" if not is3d else ""}_stereochemistry\.sd.*',
+    )
+    total = get_num_rows_in_file(
+        filetype='structures', is3D=is3d, version=version, root_folder=root_folder,
+    )
+    return _prefer_parquet(filenames), total
+
+
+class FingerprintDiskUsage(NamedTuple):
+    """Disk space adding a fingerprint to an FPSubSim2 database takes, in bytes."""
+
+    #: how much larger the database ends up
+    added: int
+    #: free space needed while it is added
+    peak: int
+
+
+def _fp_row_size(length: int) -> int:
+    """Bytes one molecule takes in an uncompressed table of a *length*-bit fingerprint."""
+    return tb.Description(create_schema(length)().columns)._v_dtype.itemsize
 
 
 def _derive_connectivity(props: dict, rdmol: Chem.Mol) -> tuple[str, str]:
@@ -260,6 +302,59 @@ def _build_result_df(
     return df.with_columns(pl.Series(score_col, scores))
 
 
+def _close_open_nodes(h5file) -> None:
+    """Close nodes of *h5file* left open, which would keep it locked."""
+    try:
+        nodes = list(h5file.walk_nodes('/'))
+    except Exception:  # noqa: BLE001 - nothing to close is not a failure
+        return
+    for node in nodes:
+        if node is getattr(h5file, 'root', None):
+            continue
+        with contextlib.suppress(Exception):  # a node already closed is fine
+            node._f_close()
+
+
+@contextlib.contextmanager
+def _open_h5(path: str | Path, mode: str = 'r'):
+    """Open an HDF5 file, closing its nodes as well as the file itself."""
+    with tb.open_file(path, mode=mode) as h5file:
+        try:
+            yield h5file
+        finally:
+            # Must happen before the file closes
+            _close_open_nodes(h5file)
+
+
+def close_open_hdf5_handles(*paths: str | Path) -> list[Path]:
+    """Close HDF5 handles this process still holds on *paths*, e.g. after an interrupted build.
+
+    :param paths: files whose handles to close
+    :returns: the paths that had a handle open
+    """
+    if not HAS_TABLES:
+        return []
+    wanted = {Path(path).resolve(): Path(path) for path in paths}
+    closed = []
+    for handler in list(tb.file._open_files.handlers):
+        try:
+            resolved = Path(handler.filename).resolve()
+        except OSError:  # a name the filesystem can no longer resolve
+            continue
+        if resolved not in wanted:
+            continue
+        handler.close()
+        closed.append(wanted[resolved])
+    if closed:
+        warnings.warn(
+            'Closed a leftover HDF5 handle on '
+            + ', '.join(path.name for path in closed)
+            + ', probably left by an interrupted build in this session.',
+            stacklevel=2,
+        )
+    return closed
+
+
 def sort_db_file(filename: str | Path, verbose: bool = False) -> None:
     """Sort an FPSubSim2 HDF5 file by fingerprint popcount.
 
@@ -269,6 +364,7 @@ def sort_db_file(filename: str | Path, verbose: bool = False) -> None:
 
     :param filename: path to the ``.h5`` FPSubSim2 database
     :param verbose: show a progress bar
+    :raises PermissionError: if the database is held open elsewhere
     """
     filename = Path(filename)
     tmp_filename = filename.with_name(filename.name + '.sorting')
@@ -280,16 +376,18 @@ def sort_db_file(filename: str | Path, verbose: bool = False) -> None:
 
     try:
         _sort_into(filename, tmp_filename, filters, stats, verbose)
+        # A stale handle would block the replace
+        close_open_hdf5_handles(filename, tmp_filename)
+        replace_with_retry(tmp_filename, filename)
     except BaseException:
         tmp_filename.unlink(missing_ok=True)
         raise
-    tmp_filename.replace(filename)
 
 
 def _sort_into(filename: Path, tmp_filename: Path, filters: tb.Filters, stats: dict, verbose: bool) -> None:
     """Copy *filename* into *tmp_filename*, sorted (helper for :func:`sort_db_file`)."""
-    with tb.open_file(filename, mode='r') as src:
-        with tb.open_file(tmp_filename, mode='w') as dst:
+    with _open_h5(filename, mode='r') as src, watch_for_interrupt() as interrupted:
+        with _open_h5(tmp_filename, mode='w') as dst:
             siminfo_group = dst.create_group(
                 dst.root, 'similarity_info', 'Infos for similarity search',
             )
@@ -300,13 +398,18 @@ def _sort_into(filename: Path, tmp_filename: Path, filters: tb.Filters, stats: d
             ]
             total = sum(len(tables) for _, tables in group_tables) + 1
 
-            pbar = tqdm(total=total, desc='Optimizing FPSubSim2 file', disable=not verbose)
+            pbar = tqdm(
+                total=total, desc='Optimizing FPSubSim2 file',
+                ncols=notebook_safe_ncols(PBAR_NCOLS), disable=not verbose,
+            )
             for simfp_group, fp_tables in group_tables:
                 dst_group = simfp_group._f_copy(
                     siminfo_group, recursive=False, filters=filters, stats=stats,
                 )
                 pbar.set_description(f'Optimizing {simfp_group._v_name}')
                 for fp_table in fp_tables:
+                    # Only stop between tables, never mid-copy
+                    interrupted.check()
                     dst_fp_table = fp_table.copy(
                         dst_group,
                         fp_table.name,
@@ -333,7 +436,7 @@ def _sort_into(filename: Path, tmp_filename: Path, filters: tb.Filters, stats: d
                 dst_group._f_close()
             siminfo_group._f_close()
 
-            pbar.set_description('Optimizing remaining groups and arrays')
+            pbar.set_description('Optimizing other data')
             for node in src.iter_nodes(src.root):
                 if isinstance(node, tb.group.Group):
                     if isinstance(node, tb.group.RootGroup) or 'similarity_info' in str(node):
@@ -349,10 +452,6 @@ def _sort_into(filename: Path, tmp_filename: Path, filters: tb.Filters, stats: d
             pbar.close()
 
 
-# ---------------------------------------------------------------------------
-# FPSubSim2 — database creation and loading
-# ---------------------------------------------------------------------------
-
 class FPSubSim2:
     """Create, load, and extend a multi-fingerprint similarity/substructure database.
 
@@ -360,7 +459,7 @@ class FPSubSim2:
 
     * one or more fingerprint tables (for Tanimoto / Tversky similarity)
     * a serialised RDKit ``SubstructLibrary`` (for exact subgraph isomorphism)
-    * a molecule-ID → ``(connectivity, InChIKey)`` mapping table
+    * a molecule-ID -> ``(connectivity, InChIKey)`` mapping table
     """
 
     def __init__(self) -> None:
@@ -370,10 +469,6 @@ class FPSubSim2:
         self.is3d: bool | None = None
         self.sd_file: Path | None = None
         self.h5_filename: Path | None = None
-
-    # ------------------------------------------------------------------
-    # Construction
-    # ------------------------------------------------------------------
 
     def create_from_papyrus(
             self,
@@ -410,23 +505,7 @@ class FPSubSim2:
             raise ValueError(f'Version {self.version.version} not found. Did you download it first?')
         self.is3d = is3d
 
-        _set_root_folder(root_folder)
-
-        structure_dir = pystow.join(
-            'papyrus', self.version.pystow_path_key, 'structures',
-        )
-        filenames = locate_file(
-            structure_dir,
-            rf'\d+\.\d+_combined_{3 if is3d else 2}D_set_'
-            rf'with{"out" if not is3d else ""}_stereochemistry\.sd.*',
-        )
-        self.sd_file = _prefer_parquet(filenames)
-        total = get_num_rows_in_file(
-            filetype='structures',
-            is3D=is3d,
-            version=self.version,
-            root_folder=root_folder,
-        )
+        self.sd_file, total = papyrus_structures_file(self.version, is3d, root_folder)
         self.create(
             sd_file=self.sd_file,
             outfile=outfile,
@@ -504,11 +583,18 @@ class FPSubSim2:
             )
         except BaseException:
             # Remove all build artifacts, incl. sort_db_file's own '.sorting'.
-            for path in self.h5_filename.parent.glob(f'{self.h5_filename.name}*'):
-                path.unlink(missing_ok=True)
+            artifacts = list(self.h5_filename.parent.glob(f'{self.h5_filename.name}*'))
+            close_open_hdf5_handles(*artifacts)
+            for path in artifacts:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    # Keep the original error
+                    pass
             raise
 
-        self.h5_filename.replace(final_h5_filename)
+        close_open_hdf5_handles(self.h5_filename, final_h5_filename)
+        replace_with_retry(self.h5_filename, final_h5_filename)
         self.h5_filename = final_h5_filename
         self.load(self.h5_filename)
 
@@ -524,8 +610,25 @@ class FPSubSim2:
             pattern_holder_bits: int,
     ) -> None:
         """Write the schema to ``self.h5_filename`` and populate it."""
+        self._write_schema(fingerprint, dim_tag, resolved_n_shards, pattern_holder_bits)
+
+        if parallel:
+            self._parallel_create(njobs, fingerprint, progress, total, resolved_n_shards, pattern_holder_bits)
+        else:
+            self._single_process_create(fingerprint, progress, total, resolved_n_shards, pattern_holder_bits)
+
+    def _write_schema(
+            self,
+            fingerprint: list[Fingerprint],
+            dim_tag: str,
+            resolved_n_shards: int,
+            pattern_holder_bits: int,
+    ) -> None:
+        """Create the empty groups, tables and arrays the build fills in."""
         filters = tb.Filters()
-        with tb.open_file(self.h5_filename, mode='w') as h5file:
+        # A stale handle from an unfinished build would block truncation
+        close_open_hdf5_handles(self.h5_filename)
+        with _open_h5(self.h5_filename, mode='w') as h5file:
             simil_group = h5file.create_group(
                 h5file.root, 'similarity_info', 'Infos for similarity search',
             )
@@ -586,15 +689,6 @@ class FPSubSim2:
                 fp_table.attrs.length = fp_type.length
                 fp_table.attrs.fp_params = json.dumps(fp_type.params)
 
-        if parallel:
-            self._parallel_create(njobs, fingerprint, progress, total, resolved_n_shards, pattern_holder_bits)
-        else:
-            self._single_process_create(fingerprint, progress, total, resolved_n_shards, pattern_holder_bits)
-
-    # ------------------------------------------------------------------
-    # Load
-    # ------------------------------------------------------------------
-
     def load(self, fpsubsim_path: str | Path) -> None:
         """Load an existing FPSubSim2 database file.
 
@@ -606,7 +700,7 @@ class FPSubSim2:
             raise ValueError(f'File does not exist: {fpsubsim_path!r}')
 
         try:
-            with tb.open_file(fpsubsim_path) as h5file:
+            with _open_h5(fpsubsim_path) as h5file:
                 rdkit_version, version_str, dim_tag = h5file.root.config.read()[0]
         except Exception as exc:
             raise ValueError(
@@ -631,10 +725,6 @@ class FPSubSim2:
         # Invalidate the fingerprint cache so the next access re-reads the file.
         self._avail_fp: dict | None = None
 
-    # ------------------------------------------------------------------
-    # Internal: single-process creation
-    # ------------------------------------------------------------------
-
     def _single_process_create(
             self,
             fingerprint: list[Fingerprint],
@@ -646,7 +736,7 @@ class FPSubSim2:
         """Populate similarity and substructure tables from a single process."""
         if self.h5_filename is None:
             raise RuntimeError('h5_filename not set before _single_process_create()')
-        with tb.open_file(self.h5_filename, mode='r+') as h5file:
+        with _open_h5(self.h5_filename, mode='r+') as h5file:
             libs = [
                 SubstructLibrary(CachedSmilesMolHolder(), PatternHolder(pattern_holder_bits))
                 for _ in range(n_shards)
@@ -654,7 +744,7 @@ class FPSubSim2:
             # shard_mol_ids[s][k] = true idnumber of shard s's k-th AddMol().
             shard_mol_ids: list[list[int]] = [[] for _ in range(n_shards)]
             mappings_table = h5file.root.mol_mappings
-            # Map each fingerprint repr → HDF5 table path (consistent key everywhere).
+            # Map each fingerprint repr -> HDF5 table path (consistent key everywhere).
             table_paths = {repr(fp): _fp_table_path(fp) for fp in fingerprint}
             fps = defaultdict(list)
             mappings = []
@@ -662,8 +752,9 @@ class FPSubSim2:
             with MolSupplier(source=self.sd_file, total=total,
                              show_progress=progress, start_id=1,
                              desc='🔍 Building FPSubSim2 database',
-                             ) as supplier:
+                             ) as supplier, watch_for_interrupt() as interrupted:
                 for mol_id, rdmol in supplier:
+                    interrupted.check()  # RDKit swallows Ctrl-C while it fingerprints
                     shard_idx = _shard_for_mol_id(mol_id, n_shards)
                     libs[shard_idx].AddMol(rdmol)
                     shard_mol_ids[shard_idx].append(mol_id)
@@ -706,10 +797,6 @@ class FPSubSim2:
 
         sort_db_file(self.h5_filename, verbose=progress)
 
-    # ------------------------------------------------------------------
-    # Internal: parallel creation
-    # ------------------------------------------------------------------
-
     def _parallel_create(
             self,
             njobs: int,
@@ -739,7 +826,7 @@ class FPSubSim2:
         """
         if self.h5_filename is None:
             raise RuntimeError('h5_filename not set before _parallel_create()')
-        # Pass only (type, params) pairs to worker processes — instances are
+        # Pass only (type, params) pairs to worker processes - instances are
         # not safe to share across process boundaries.
         fp_specs = [(type(fp), fp.params) for fp in fingerprint]
         table_paths = {repr(fp): _fp_table_path(fp) for fp in fingerprint}
@@ -800,7 +887,18 @@ class FPSubSim2:
 
         procs = [p for p in (reader, fp_writer, subst_writer, *workers) if p is not None]
         wait_first = [p for p in (reader, *workers) if p is not None]
-        pbar = tqdm(total=total, smoothing=0.0, desc='🔍 Building FPSubSim2 database') if progress else None
+        pbar = tqdm(
+            total=total, smoothing=0.0, desc='🔍 Building FPSubSim2 database',
+            ncols=notebook_safe_ncols(PBAR_NCOLS),
+        ) if progress else None
+        def _wait_for(children: list, interrupted) -> None:
+            """Poll *children* while updating the bar, so a Ctrl-C is noticed."""
+            remaining = list(children)
+            while remaining:
+                interrupted.check()
+                _pump_progress_queue(progress_queue, pbar)
+                remaining = [p for p in remaining if p.is_alive()]
+
         try:
             if reader is not None:
                 reader.start()
@@ -809,24 +907,21 @@ class FPSubSim2:
             for w in workers:
                 w.start()
 
-            if progress_queue is not None:
-                # Poll instead of blocking join() so the bar updates live.
-                remaining = list(wait_first)
-                while remaining:
-                    _pump_progress_queue(progress_queue, pbar)
-                    remaining = [p for p in remaining if p.is_alive()]
-            for p in wait_first:
-                p.join()
+            with watch_for_interrupt() as interrupted:
+                if progress_queue is not None:
+                    _wait_for(wait_first, interrupted)
+                for p in wait_first:
+                    p.join()
 
-            fp_output_queue.put('STOP')
+                fp_output_queue.put('STOP')
 
-            if progress_queue is not None:
-                while fp_writer.is_alive():
-                    _pump_progress_queue(progress_queue, pbar)
-            fp_writer.join()
-            if progress_queue is not None:
-                _pump_progress_queue(progress_queue, pbar, timeout=0.0)  # catch any late-arriving count
-            subst_writer.join()
+                if progress_queue is not None:
+                    _wait_for([fp_writer], interrupted)
+                    fp_writer.join()
+                    _pump_progress_queue(progress_queue, pbar, timeout=0.0)  # catch any late-arriving count
+                else:
+                    fp_writer.join()
+                subst_writer.join()
         finally:
             # No-op on the happy path; on exception, terminates whatever's
             # still alive (including a subst_writer stuck in .wait()).
@@ -845,10 +940,6 @@ class FPSubSim2:
 
         sort_db_file(self.h5_filename, verbose=progress)
 
-    # ------------------------------------------------------------------
-    # Fingerprint and substructure library access
-    # ------------------------------------------------------------------
-
     @property
     def available_fingerprints(self) -> dict:
         """Map each stored fingerprint's signature to its :class:`~fingerprint.Fingerprint` instance.
@@ -859,7 +950,7 @@ class FPSubSim2:
         if self._avail_fp is not None:
             return self._avail_fp
         self._avail_fp = {}
-        with tb.open_file(self.h5_filename, mode='r') as h5file:
+        with _open_h5(self.h5_filename, mode='r') as h5file:
             for group in h5file.walk_groups('/similarity_info/'):
                 if not group._v_name:
                     continue
@@ -889,7 +980,7 @@ class FPSubSim2:
         """
         if self.h5_filename is None or not self.h5_filename.is_file():
             raise ValueError('Database file must be created first.')
-        with tb.open_file(self.h5_filename, mode='r') as h5file:
+        with _open_h5(self.h5_filename, mode='r') as h5file:
             subst_group = h5file.root.substructure_info
             format_version = getattr(subst_group._v_attrs, 'format_version', 1)
             if format_version == 1:
@@ -973,21 +1064,38 @@ class FPSubSim2:
             in_memory_fps=in_memory_fps, fps_sort=fps_sort,
         )
 
-    # ------------------------------------------------------------------
-    # Mutation helpers
-    # ------------------------------------------------------------------
+    def fingerprint_disk_usage(self, fingerprint: Fingerprint) -> FingerprintDiskUsage:
+        """Estimate (upper bound) the disk space :meth:`add_fingerprint` would take.
+
+        :param fingerprint: the :class:`~fingerprint.Fingerprint` to add
+        :raises RuntimeError: if no database is loaded
+        """
+        if self.h5_filename is None:
+            raise RuntimeError('call create_from_papyrus()/create()/load() before fingerprint_disk_usage()')
+        with _open_h5(self.h5_filename, mode='r') as h5file:
+            n_molecules = h5file.root.mol_mappings.nrows
+        uncompressed = n_molecules * _fp_row_size(fingerprint.length)
+        # Popcount index: sorted int64 column plus row numbers
+        index = n_molecules * 16
+        added = uncompressed + index
+        current = Path(self.h5_filename).stat().st_size
+        # Working copy with the new table, plus its sorted copy
+        peak = (current + uncompressed + index) + (current + added)
+        return FingerprintDiskUsage(added=added, peak=peak)
 
     def add_fingerprint(
             self,
             fingerprint: Fingerprint,
-            papyrus_sd_file: str,
+            papyrus_sd_file: str | Path,
             progress: bool = True,
             total: int | None = None,
     ) -> None:
         """Add a new fingerprint type to the database.
 
+        Works on a copy, so the database is untouched on failure.
+
         :param fingerprint: the :class:`~fingerprint.Fingerprint` to add
-        :param papyrus_sd_file: SD file containing the structures
+        :param papyrus_sd_file: SD file the database was built from
         :param progress: display a progress bar
         :param total: molecule count for the progress bar
         """
@@ -998,15 +1106,33 @@ class FPSubSim2:
         if signature in available_fps:
             print(f'Fingerprint {signature!r} is already available.')
             return
-        backend = PyTablesMultiFpStorageBackend(self.h5_filename, available_fps[0])
-        backend.change_fp_for_append(fingerprint)
-        backend.append_fps(
-            MolSupplier(source=papyrus_sd_file),
-            total=total,
-            progress=progress,
-        )
-        # Invalidate the fingerprint cache.
-        self._avail_fp = None
+        h5_filename = Path(self.h5_filename)
+        work_file = h5_filename.with_name(h5_filename.name + '.adding')
+        try:
+            close_open_hdf5_handles(work_file)
+            shutil.copyfile(h5_filename, work_file)
+            backend = PyTablesMultiFpStorageBackend(work_file, available_fps[0], in_memory_fps=False)
+            backend.change_fp_for_append(fingerprint)
+            with MolSupplier(source=papyrus_sd_file) as supplier:
+                backend.append_fps(
+                    supplier, total=total, progress=progress,
+                    desc=f'🔍 Adding {fingerprint.name} fingerprints',
+                )
+            close_open_hdf5_handles(work_file, h5_filename)
+            replace_with_retry(work_file, h5_filename)
+        except BaseException:
+            leftovers = [work_file, work_file.with_name(work_file.name + '.sorting')]
+            close_open_hdf5_handles(*leftovers)
+            for path in leftovers:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    # Keep the original error
+                    pass
+            raise
+        finally:
+            # Invalidate the fingerprint cache.
+            self._avail_fp = None
 
     def add_molecules(
             self,
@@ -1023,7 +1149,7 @@ class FPSubSim2:
         if self.h5_filename is None:
             raise RuntimeError('call create_from_papyrus()/create()/load() before add_molecules()')
 
-        with tb.open_file(self.h5_filename, mode='r') as h5file:
+        with _open_h5(self.h5_filename, mode='r') as h5file:
             # +1: continue after the last idnumber, don't reuse it.
             start_id = max(
                 (row['idnumber'] for row in h5file.root.mol_mappings.iterrows()), default=0,
@@ -1037,7 +1163,7 @@ class FPSubSim2:
             for mol_id, rdmol in supplier:
                 connectivity, inchikey = _derive_connectivity(rdmol.GetPropsAsDict(), rdmol)
                 mappings.append((mol_id, connectivity, inchikey))
-        with tb.open_file(self.h5_filename, mode='a') as h5file:
+        with _open_h5(self.h5_filename, mode='a') as h5file:
             h5file.root.mol_mappings.append(mappings)
             h5file.root.mol_mappings.flush()
             h5file.root.mol_mappings.cols.idnumber.reindex()
@@ -1055,15 +1181,16 @@ class FPSubSim2:
             substruct_lib = cast(PapyrusSubstructureLibrary, self.get_substructure_lib())
             with MolSupplier(source=papyrus_sd_file, total=total,
                              show_progress=progress, start_id=start_id,
-                             ) as supplier:
+                             ) as supplier, watch_for_interrupt() as interrupted:
                 for _, rdmol in supplier:
+                    interrupted.check()  # RDKit swallows Ctrl-C while it fingerprints
                     substruct_lib.AddMol(rdmol)
 
             lib_bytes = _serialize_substruct_lib(substruct_lib)
             padding = _padding_for(lib_bytes)
             lib_bytes = _pad_to_int64(lib_bytes)
 
-            with tb.open_file(self.h5_filename, mode='a') as h5file:
+            with _open_h5(self.h5_filename, mode='a') as h5file:
                 h5file.remove_node(h5file.root.substructure_info.substruct_lib)
                 arr = h5file.create_earray(
                     h5file.root.substructure_info, 'substruct_lib',
@@ -1076,8 +1203,9 @@ class FPSubSim2:
             new_mol_ids_by_shard: defaultdict[int, list[int]] = defaultdict(list)
             with MolSupplier(source=papyrus_sd_file, total=total,
                              show_progress=progress, start_id=start_id,
-                             ) as supplier:
+                             ) as supplier, watch_for_interrupt() as interrupted:
                 for mol_id, rdmol in supplier:
+                    interrupted.check()  # RDKit swallows Ctrl-C while it fingerprints
                     shard_idx = _shard_for_mol_id(mol_id, sharded_lib.n_shards)
                     lib = sharded_lib._resident[shard_idx]
                     if lib is None:
@@ -1087,7 +1215,7 @@ class FPSubSim2:
                     new_mol_ids_by_shard[shard_idx].append(mol_id)
 
             # Only shards that actually received new molecules are rewritten.
-            with tb.open_file(self.h5_filename, mode='a') as h5file:
+            with _open_h5(self.h5_filename, mode='a') as h5file:
                 for shard_idx, new_ids in new_mol_ids_by_shard.items():
                     # Non-None: populated for every touched shard in the loop above.
                     lib = cast(PapyrusSubstructureLibrary, sharded_lib._resident[shard_idx])
@@ -1110,10 +1238,6 @@ class FPSubSim2:
         sort_db_file(self.h5_filename, verbose=progress)
 
 
-# ---------------------------------------------------------------------------
-# Substructure-library serialisation helpers
-# ---------------------------------------------------------------------------
-
 def _padding_for(data: bytes) -> int:
     """Return the number of zero bytes needed to align *data* to 8 bytes."""
     remainder = len(data) % 8
@@ -1130,10 +1254,6 @@ def _pad_to_int64(data: bytes) -> bytes:
     padding = _padding_for(data)
     return data + b'\x00' * padding if padding else data
 
-
-# ---------------------------------------------------------------------------
-# Multi-process worker functions (module-level so they are pickleable)
-# ---------------------------------------------------------------------------
 
 def _reader_process(
         sd_file: str,
@@ -1309,7 +1429,7 @@ def _fp_writer_process(
     similarity_insert: defaultdict[str, list] = defaultdict(list)
 
     try:
-        with tb.open_file(h5_filename, mode='r+') as h5file:
+        with _open_h5(h5_filename, mode='r+') as h5file:
             while True:
                 data = fp_output_queue.get()
                 if data == 'STOP':
@@ -1344,7 +1464,7 @@ def _fp_writer_process(
                         node.flush()
                     similarity_insert = defaultdict(list)
 
-        with tb.open_file(h5_filename, mode='r+') as h5file:
+        with _open_h5(h5_filename, mode='r+') as h5file:
             h5file.root.mol_mappings.cols.idnumber.reindex()
     finally:
         fp_writer_done.set()
@@ -1367,7 +1487,7 @@ def _subst_writer_process(
 
     fp_writer_done.wait()
 
-    with tb.open_file(h5_filename, mode='r+') as h5file:
+    with _open_h5(h5_filename, mode='r+') as h5file:
         for shard_idx, (lib_bytes, padding, mol_ids) in shards.items():
             shard_table = h5file.get_node(f'/substructure_info/shard_{shard_idx}/substruct_lib')
             shard_table.attrs.padding = padding
@@ -1376,10 +1496,6 @@ def _subst_writer_process(
                 np.array(mol_ids, dtype=np.int64),
             )
 
-
-# ---------------------------------------------------------------------------
-# PyTables storage backend
-# ---------------------------------------------------------------------------
 
 class PyTablesMultiFpStorageBackend(BaseStorageBackend):
     """PyTables-backed storage backend for multi-fingerprint FPSubSim2 databases."""
@@ -1397,7 +1513,7 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
         self.fp_filename = fp_filename
         self.name = 'pytables'
 
-        with tb.open_file(self.fp_filename, mode='r') as fp_file:
+        with _open_h5(self.fp_filename, mode='r') as fp_file:
             self._fp_table_mappings: dict[str, list[str]] = {}
             for group in fp_file.walk_groups('/similarity_info/'):
                 if not group._v_name:
@@ -1425,12 +1541,12 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
             self.load_fps(in_memory_fps, fps_sort)
         self.load_popcnt_bins(fps_sort)
 
-        with tb.open_file(self.fp_filename, mode='r') as fp_file:
+        with _open_h5(self.fp_filename, mode='r') as fp_file:
             self.chunk_size = fp_file.get_node(self._current_fp_path).chunkshape[0] * 120
 
     def read_parameters(self) -> tuple[str, dict, str]:
         """Read fingerprint metadata for the currently selected fingerprint."""
-        with tb.open_file(self.fp_filename, mode='r') as fp_file:
+        with _open_h5(self.fp_filename, mode='r') as fp_file:
             rdkit_ver = fp_file.root.config[0]
             fp_table = fp_file.get_node(self._current_fp_path)
             fp_type = fp_table.attrs.fp_type
@@ -1439,7 +1555,7 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
 
     def get_fps_chunk(self, chunk_range: tuple[int, int]) -> np.ndarray:
         """Read fingerprints in row range *chunk_range* (start, stop) from the current table."""
-        with tb.open_file(self.fp_filename, mode='r') as fp_file:
+        with _open_h5(self.fp_filename, mode='r') as fp_file:
             return fp_file.get_node(self._current_fp_path)[slice(*chunk_range)]
 
     def load_popcnt_bins(self, fps_sort: bool) -> None:
@@ -1447,12 +1563,12 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
         if fps_sort:
             self.popcnt_bins = self.calc_popcnt_bins(self.fps)
         else:
-            with tb.open_file(self.fp_filename, mode='r') as fp_file:
+            with _open_h5(self.fp_filename, mode='r') as fp_file:
                 self.popcnt_bins = fp_file.get_node(self._current_popcounts_path).read()
 
     def load_fps(self, in_memory_fps: bool, fps_sort: bool) -> None:
         """Load fingerprints into memory for the currently selected fingerprint type."""
-        with tb.open_file(self.fp_filename, mode='r') as fp_file:
+        with _open_h5(self.fp_filename, mode='r') as fp_file:
             fps = fp_file.get_node(self._current_fp_path)[:]
             if fps_sort:
                 fps.sort(order='popcnt')
@@ -1463,7 +1579,7 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
 
     def delete_fps(self, ids_list: list[int]) -> None:
         """Delete fingerprint rows by their integer IDs."""
-        with tb.open_file(self.fp_filename, mode='a') as fp_file:
+        with _open_h5(self.fp_filename, mode='a') as fp_file:
             fps_table = fp_file.get_node(self._current_fp_path)
             for fp_id in ids_list:
                 to_delete = [
@@ -1479,23 +1595,35 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
             progress: bool = True,
             total: int | None = None,
             sort: bool = True,
+            desc: str | None = None,
     ) -> None:
-        """Append fingerprints for molecules from *supplier* to the database."""
-        with tb.open_file(self.fp_filename, mode='a') as fp_file:
+        """Append fingerprints for molecules from *supplier* to the database.
+
+        :param supplier: molecules to append
+        :param progress: display a progress bar
+        :param total: molecule count for the progress bar
+        :param sort: sort the database by popcount afterwards
+        :param desc: progress bar description
+        """
+        with _open_h5(self.fp_filename, mode='a') as fp_file, watch_for_interrupt() as interrupted:
             fps_table = fp_file.get_node(self._current_fp_path)
             # +1: continue after the last existing id, don't reuse it.
             start_id = max(
                 (row['fp_id'] for row in fps_table.iterrows()), default=0,
             ) + 1
-            supplier.set_start_progress_total(start_id, progress, total)
+            supplier.set_start_progress_total(start_id, progress, total, desc)
             fps = []
             for mol_id, rdmol in supplier:
+                interrupted.check()  # RDKit may swallow Ctrl-C while it fingerprints
                 fps.append((mol_id, *self._fp_func.get(rdmol)))
                 if len(fps) == BATCH_WRITE_SIZE:
                     fps_table.append(fps)
                     fps = []
             if fps:
                 fps_table.append(fps)
+            # Sorting needs a popcount index
+            if not fps_table.cols.popcnt.is_indexed:
+                fps_table.cols.popcnt.create_index(kind='full')
         if sort:
             sort_db_file(self.fp_filename, verbose=progress)
 
@@ -1508,7 +1636,7 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
         particle = create_schema(fingerprint.length)
         filters = tb.Filters()
 
-        with tb.open_file(self.fp_filename, mode='a') as fp_file:
+        with _open_h5(self.fp_filename, mode='a') as fp_file:
             fp_group = fp_file.create_group(
                 '/similarity_info/', self._current_fp,
                 f'Similarity {self._current_fp}',
@@ -1525,22 +1653,17 @@ class PyTablesMultiFpStorageBackend(BaseStorageBackend):
                 fp_group, 'popcounts', tb.ObjectAtom(),
                 f'Popcounts of {fp_group._v_name}',
             )
+            # Read before the file (and node) is closed
+            group_name = fp_group._v_name
 
-        self._current_fp_path = f'/similarity_info/{fp_group._v_name}/fps'
-        self._current_popcounts_path = f'/similarity_info/{fp_group._v_name}/popcounts'
+        self._current_fp_path = f'/similarity_info/{group_name}/fps'
+        self._current_popcounts_path = f'/similarity_info/{group_name}/popcounts'
         self.fp_type, self.fp_params, self.rdkit_ver = self.read_parameters()
         self._fp_func = get_fp_from_name(self.fp_type, **self.fp_params)
-        print(f'Empty table created for {self._current_fp!r}. '
-              'Call `append_fps` to populate it.',
-              )
 
-
-# ---------------------------------------------------------------------------
-# Mapping helper mixin
-# ---------------------------------------------------------------------------
 
 class _MappingMixin:
-    """Mixin that provides molecule-ID → Papyrus-identifier lookup."""
+    """Mixin that provides molecule-ID -> Papyrus-identifier lookup."""
 
     fp_filename: str | Path  # supplied by concrete subclass
 
@@ -1561,24 +1684,20 @@ class _MappingMixin:
             if int(i) != i:
                 raise ValueError(f'All indices must be integers; got {i!r}.')
 
-        with tb.open_file(self.fp_filename) as fp_file:
+        with _open_h5(self.fp_filename) as fp_file:
             mappings_table = fp_file.root.mol_mappings
             colnames = mappings_table.cols._v_colnames
             data = mappings_table.read()
 
         full = _decode_bytes_df(pl.DataFrame({c: data[c] for c in colnames}))
         result = pl.DataFrame({'idnumber': pl.Series(ids, dtype=pl.Int64)}).join(
-            full, on='idnumber', how='left',
+            full, on='idnumber', how='left', maintain_order='left',
         )
         missing = result.filter(pl.col('InChIKey').is_null())
         if missing.height:
             raise ValueError(f'Index {missing["idnumber"][0]} not found in the database.')
         return result
 
-
-# ---------------------------------------------------------------------------
-# Similarity search engines
-# ---------------------------------------------------------------------------
 
 class BaseMultiFpEngine(_MappingMixin, BaseEngine, ABC):
     """Abstract base for CPU and GPU similarity search engines."""
@@ -1786,10 +1905,6 @@ class FPSubSim2CudaEngine(BaseMultiFpEngine, FPSim2CudaEngine):
         )
 
 
-# ---------------------------------------------------------------------------
-# Substructure library with Papyrus identifier mapping
-# ---------------------------------------------------------------------------
-
 class PapyrusSubstructureLibrary(_MappingMixin, SubstructLibrary):
     """RDKit ``SubstructLibrary`` extended with Papyrus identifier lookup.
 
@@ -1835,15 +1950,19 @@ class PapyrusSubstructureLibrary(_MappingMixin, SubstructLibrary):
             })
         if isinstance(query, str):
             query = load_molecule(query)
-        raw_ids = list(super().GetMatches(
-            query=query,
-            recursionPossible=recursionPossible,
-            useChirality=useChirality,
-            useQueryQueryMatches=useQueryQueryMatches,
-            numThreads=numThreads,
-            maxResults=maxResults,
-        ),
-        )
+        try:
+            raw_ids = list(super().GetMatches(
+                query=query,
+                recursionPossible=recursionPossible,
+                useChirality=useChirality,
+                useQueryQueryMatches=useQueryQueryMatches,
+                numThreads=numThreads,
+                maxResults=maxResults,
+            ),
+            )
+        finally:
+            # RDKit does not restore Python's Ctrl-C handler
+            rearm_python_interrupt()
         if not raw_ids:
             return pl.DataFrame(schema={
                 'idnumber': pl.Int64, 'connectivity': pl.Utf8, 'InChIKey': pl.Utf8,
@@ -1855,10 +1974,6 @@ class PapyrusSubstructureLibrary(_MappingMixin, SubstructLibrary):
         """Alias for :meth:`GetMatches` with default parameters."""
         return self.GetMatches(query)
 
-
-# ---------------------------------------------------------------------------
-# Sharded substructure library
-# ---------------------------------------------------------------------------
 
 class PapyrusShardedSubstructureLibrary:
     """Substructure search across a sharded FPSubSim2 database.
@@ -1943,7 +2058,11 @@ class PapyrusShardedSubstructureLibrary:
             with ThreadPoolExecutor(max_workers=self.n_shards) as pool:
                 frames = list(pool.map(_query_shard, range(self.n_shards)))
         else:
-            frames = [_query_shard(i) for i in range(self.n_shards)]
+            with watch_for_interrupt() as interrupted:
+                frames = []
+                for shard_idx in range(self.n_shards):
+                    interrupted.check()  # RDKit swallows Ctrl-C while matching
+                    frames.append(_query_shard(shard_idx))
 
         non_empty = [df for df in frames if df.height > 0]
         if not non_empty:

@@ -15,15 +15,13 @@ import pandas as pd
 import polars as pl
 import prodec
 import pystow
+from tqdm.auto import tqdm
 
 from . import download, preprocess, reader, subsim_search
 from .fingerprint import Fingerprint, MorganFingerprint
 from .matchRCSB import get_matches as get_pdb_matches
 from .utils import IO
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
 
 def _ensure_papyrus_version(version: str | IO.PapyrusVersion) -> IO.PapyrusVersion:
     """Return a :class:`~utils.IO.PapyrusVersion` from *version*.
@@ -40,7 +38,7 @@ def _ensure_papyrus_version(version: str | IO.PapyrusVersion) -> IO.PapyrusVersi
 
 
 def _ceil_div(numerator: int, denominator: int) -> int:
-    """Return ⌈numerator / denominator⌉ without floating-point arithmetic."""
+    """Return ceil(numerator / denominator) without floating-point arithmetic."""
     return -(-numerator // denominator)
 
 
@@ -56,35 +54,11 @@ def _id_column(is3d: bool) -> str:
     return 'InChIKey' if is3d else 'connectivity'
 
 
-#: Exceptions signalling "this isn't available locally yet" - the trigger to
-#: download it, throughout this module's various "try to read; download and
-#: retry on a cache miss" call sites. FileNotFoundError/NotADirectoryError
-#: come from utils.IO.locate_file when a file is genuinely missing; KeyError
-#: from get_num_rows_in_file's data_size.json lookup. OSError/ValueError
-#: come from utils.IO.process_data_version (reached via every reader.py
-#: function through _resolve_version) - its own two documented exceptions
-#: for "no Papyrus data downloaded at all" and "this specific version isn't
-#: among the downloaded ones" respectively. Missing these two here used to
-#: crash instead of downloading the very first time a given version was
-#: ever requested on a machine that already had a *different* version
-#: downloaded (get_downloaded_versions returns non-empty, so the OSError
-#: branch is skipped, but the requested version itself isn't in that list).
+#: Exceptions meaning "not available locally yet", triggering a download.
 _NOT_AVAILABLE_LOCALLY: tuple[type[Exception], ...] = (
     FileNotFoundError, NotADirectoryError, KeyError, OSError, ValueError,
 )
 
-
-# ---------------------------------------------------------------------------
-# Deferred loading
-# ---------------------------------------------------------------------------
-#
-# A freshly-constructed PapyrusDataset must not download (or even check for)
-# its bioactivity/protein files until data is actually needed - not at
-# construction, and not when a filter (keep_quality, keep_accession, …) is
-# applied, only once aggregate() (or an alias, or an equivalent - .proteins(),
-# .match_rcsb_pdb(), FPSubSim2-backed filters) forces materialisation. Every
-# filter method just wraps the *unresolved* state in one more pending
-# operation instead.
 
 class _Deferred:
     """A value computed by *loader* the first time it's needed, then cached."""
@@ -153,25 +127,9 @@ def _apply_lazy(data: Any, fn: Callable[..., Any], **kwargs: Any) -> Any:
 
 
 class _PapyrusSource:
-    """Downloads (if needed) and reads the bioactivity/protein files for one ``(version, is3d, plusplus)`` selection.
+    """Download and read the bioactivity/protein files for one (version, is3d, plusplus).
 
-    Loaded at most once, however many :class:`PapyrusDataset`/
-    :class:`_LazyBioactivity` instances in a filter chain need them.
-
-    Also the single place that collects, across an entire filter chain, which
-    descriptor sets and/or molecular structures will be needed downstream
-    (via :meth:`request_descriptors`/:meth:`request_structures`, called by
-    :meth:`PapyrusDataset.molecular_descriptors`/:meth:`PapyrusDataset.molecules`
-    and their :class:`PapyrusMoleculeSet` counterparts while the chain is
-    still being built, i.e. before any ``.agg()``). Since one
-    :class:`_PapyrusSource` instance is shared by reference across every
-    :class:`PapyrusDataset` derived from the same root (threaded through
-    ``papyrus_params['_source']``), by the time materialisation actually
-    starts every requirement registered anywhere in the chain is already
-    known - so :meth:`_ensure_loaded` can issue one combined
-    :func:`~download.download_papyrus` call covering everything instead of
-    one separate download-and-convert cycle per file type as each is first
-    touched.
+    Shared across a filter chain, it downloads all files the chain needs at once.
     """
 
     def __init__(
@@ -261,14 +219,7 @@ class _PapyrusSource:
     def _ensure_loaded(self) -> None:
         if self._loaded:
             return
-        # Download the bioactivity file matching (is3d, plusplus), the
-        # always-needed protein-target file, and every descriptor
-        # set/structures requested anywhere in the chain so far (see
-        # request_descriptors/request_structures) - all in one combined
-        # call, rather than downloading bioactivity+proteins here and
-        # leaving descriptors/structures to trigger their own separate
-        # download cycle later when first read. See PapyrusDataset.__init__
-        # for why is_local_version_available can't gate this.
+        # Download every requested file in a single call
         try:
             self._num_rows, self._bioactivity, self._proteins = self._load()
             need_download = self._missing_registered_extras()
@@ -307,14 +258,10 @@ class _PapyrusSource:
         return self._num_rows
 
 
-# ---------------------------------------------------------------------------
-# PapyrusDataset
-# ---------------------------------------------------------------------------
-
 class PapyrusDataset:
-    """Papyrus dataset — the main entry point for data access and filtering.
+    """Papyrus dataset - the main entry point for data access and filtering.
 
-    Every filter method (``keep_*``, ``contains``, ``isin``, …) returns a new
+    Every filter method (``keep_*``, ``contains``, ``isin``, ...) returns a new
     :class:`PapyrusDataset` whose data stream is lazily filtered.  Call
     :meth:`aggregate` (or an alias: :meth:`agg`, :meth:`collect`,
     :meth:`to_dataframe`, :meth:`consume_chunks`) to materialise into a DataFrame.
@@ -356,9 +303,7 @@ class PapyrusDataset:
             file downloaded for this dataset, and later for any descriptor
             fetched lazily through it, is converted to Parquet and the
             ``.xz`` original is deleted, matching :func:`~download.download_papyrus`)
-        :param disk_margin: safety margin passed to
-            :func:`~download.download_papyrus` for any download this
-            dataset triggers (default: 0.10)
+        :param disk_margin: fraction of the disk to keep free without asking (default: 0.10)
         :raises ValueError: if both *is3d* and *plusplus* are True (the 3D
             Papyrus++ combination does not exist)
         """
@@ -368,34 +313,7 @@ class PapyrusDataset:
             download_progress, keep_original_files, disk_margin,
         )
 
-        # Nothing is downloaded, converted, or even checked for here - only
-        # once aggregate() (or an alias, or an equivalent - .proteins(),
-        # .match_rcsb_pdb(), a similarity-search filter,
-        # keep_protein_class()/keep_organism()) actually needs the
-        # data does _PapyrusSource resolve it, downloading only the
-        # bioactivity file matching (is3d, plusplus) plus the always-needed
-        # protein-target file - not every stereo/++ combination, structures,
-        # or descriptors regardless of whether this dataset ever uses them.
-        # is_local_version_available (whether *anything* was ever downloaded
-        # for this version) can't gate this: a version downloaded before
-        # under different (is3d, plusplus) choices would wrongly look
-        # "available" while still missing the specific file needed now, so
-        # _PapyrusSource reads first and only downloads on a genuine cache
-        # miss for this exact selection.
-        #
-        # Descriptors/structures chained in before that first materialisation
-        # point (.molecular_descriptors(...), .molecules(...) - see their
-        # request_descriptors()/request_structures() calls into `source`) are
-        # folded into that same combined download instead of triggering their
-        # own separate download-and-convert cycle once they're first read -
-        # `source` is shared by reference across the whole filter chain
-        # (threaded through papyrus_params['_source']), so every requirement
-        # registered anywhere in the chain is known by the time _PapyrusSource
-        # actually resolves. Requesting one only *after* the chain has already
-        # been materialised once (e.g. calling .agg() first, then
-        # .molecular_descriptors(...).agg() on the same dataset afterwards)
-        # still triggers its own separate download at that later point - there
-        # is no way to know about a requirement that hasn't been expressed yet.
+        # Nothing is downloaded here, only once the data is needed
         self.papyrus_params: dict = dict(
             is3d=is3d,
             version=pv,
@@ -411,10 +329,6 @@ class PapyrusDataset:
         self.papyrus_protein_data = _Deferred(loader=source.get_proteins)
         self._fpsubsim2_: FPSubSim2Engine | None = None
         self._can_reset: bool = True
-
-    # ------------------------------------------------------------------
-    # Factory methods
-    # ------------------------------------------------------------------
 
     @staticmethod
     def from_dataframe(
@@ -507,10 +421,6 @@ class PapyrusDataset:
         dataset._can_reset = False
         return dataset
 
-    # ------------------------------------------------------------------
-    # Internal properties
-    # ------------------------------------------------------------------
-
     @property
     def _filter(self) -> PapyrusDataFilter:
         """Return a :class:`PapyrusDataFilter` wrapping the current state."""
@@ -530,10 +440,6 @@ class PapyrusDataset:
             papyrus_protein_data=self.papyrus_protein_data,
         )
         return self._fpsubsim2_
-
-    # ------------------------------------------------------------------
-    # Filters — bioactivity
-    # ------------------------------------------------------------------
 
     def keep_quality(self, min_quality: str) -> PapyrusDataset:
         """Keep samples at or above the given quality level.
@@ -567,10 +473,6 @@ class PapyrusDataset:
         """
         return self._filter.keep_accession(accession=accession)
 
-    # ------------------------------------------------------------------
-    # Filters — protein
-    # ------------------------------------------------------------------
-
     def keep_protein_class(
             self,
             classes: dict | list[dict] | None,
@@ -578,7 +480,7 @@ class PapyrusDataset:
     ) -> PapyrusDataset:
         """Keep samples whose targets belong to the given protein class(es).
 
-        :param classes: protein class filter — see
+        :param classes: protein class filter - see
             :func:`~preprocess.keep_protein_class` for the full syntax
         :param generic_regex: treat ``'l?'`` patterns as regular expressions
         """
@@ -596,10 +498,6 @@ class PapyrusDataset:
         :param generic_regex: allow partial / regex matching of organism names
         """
         return self._filter.keep_organism(organism=organism, generic_regex=generic_regex)
-
-    # ------------------------------------------------------------------
-    # Filters — generic column
-    # ------------------------------------------------------------------
 
     def contains(
             self,
@@ -649,10 +547,6 @@ class PapyrusDataset:
         """
         return self._filter.not_isin(column=column, values=values)
 
-    # ------------------------------------------------------------------
-    # Filters — molecular structure
-    # ------------------------------------------------------------------
-
     def create_fp_subsim_search(
             self,
             fp: Fingerprint | list[Fingerprint] | None = None,
@@ -680,18 +574,23 @@ class PapyrusDataset:
             fp: Fingerprint | None = None,
             threshold: float = 0.7,
             cuda: bool = False,
+            force: bool = False,
     ) -> PapyrusDataset:
         """Keep samples with structures similar to any of the given SMILES.
+
+        If the FPSubSim2 database lacks *fp*, you are asked whether to add it.
 
         :param smiles: query SMILES string(s)
         :param fp: fingerprint type to use (default: :class:`~fingerprint.MorganFingerprint`)
         :param threshold: Tanimoto similarity threshold (default: 0.7)
         :param cuda: use GPU-accelerated search
+        :param force: add a missing *fp* to the database without asking
         """
         if fp is None:
             fp = MorganFingerprint()
         return self._fpsubsim2.keep_similar_molecules(smiles=smiles, fp=fp,
                                                       threshold=threshold, cuda=cuda,
+                                                      force=force,
                                                       )
 
     def keep_dissimilar_molecules(
@@ -700,18 +599,23 @@ class PapyrusDataset:
             fp: Fingerprint | None = None,
             threshold: float = 0.7,
             cuda: bool = False,
+            force: bool = False,
     ) -> PapyrusDataset:
         """Keep samples with structures **not** similar to any of the given SMILES.
+
+        If the FPSubSim2 database lacks *fp*, you are asked whether to add it.
 
         :param smiles: query SMILES string(s)
         :param fp: fingerprint type to use (default: :class:`~fingerprint.MorganFingerprint`)
         :param threshold: Tanimoto similarity threshold (default: 0.7)
         :param cuda: use GPU-accelerated search
+        :param force: add a missing *fp* to the database without asking
         """
         if fp is None:
             fp = MorganFingerprint()
         return self._fpsubsim2.keep_dissimilar_molecules(smiles=smiles, fp=fp,
                                                          threshold=threshold, cuda=cuda,
+                                                         force=force,
                                                          )
 
     def keep_substructure_molecules(self, smiles: str | list[str]) -> PapyrusDataset:
@@ -727,10 +631,6 @@ class PapyrusDataset:
         :param smiles: query SMILES string(s)
         """
         return self._fpsubsim2.keep_not_substructure_molecules(smiles=smiles)
-
-    # ------------------------------------------------------------------
-    # Materialisation
-    # ------------------------------------------------------------------
 
     def _num_rows(self) -> int | None:
         """Return the total bioactivity row count - resolving (downloading first if needed) it if unknown."""
@@ -773,10 +673,6 @@ class PapyrusDataset:
     def collect(self, progress: bool = False) -> pl.DataFrame:
         """Alias for :meth:`aggregate`."""
         return self.aggregate(progress=progress)
-
-    # ------------------------------------------------------------------
-    # Derived datasets
-    # ------------------------------------------------------------------
 
     def molecules(
             self,
@@ -834,10 +730,6 @@ class PapyrusDataset:
         )
         return PapyrusPDBProteinSet(structures, self.papyrus_params)
 
-    # ------------------------------------------------------------------
-    # Descriptors
-    # ------------------------------------------------------------------
-
     def molecular_descriptors(
             self,
             desc_type: str,
@@ -862,10 +754,6 @@ class PapyrusDataset:
         if source is not None:
             source.request_descriptors(desc_type)
         return descriptor_set
-
-    # ------------------------------------------------------------------
-    # Administration
-    # ------------------------------------------------------------------
 
     def reset(self) -> bool:
         """Reset the underlying data stream to the beginning of the file.
@@ -971,12 +859,7 @@ class PapyrusDataset:
             version_arg = version
         else:
             pv = _ensure_papyrus_version(version)
-            # pystow_path_key (not .version) so remove_papyrus resolves the
-            # same on-disk folder download_papyrus wrote to - .version is the
-            # canonical new-format string, which for an old-format version
-            # would make pystow.module() create an empty sibling folder
-            # under the wrong (new-format) name instead of touching the
-            # real, old-format one.
+            # pystow_path_key matches the on-disk folder name
             version_arg = pv.pystow_path_key
         download.remove_papyrus(
             outdir=source_path,
@@ -996,9 +879,34 @@ class PapyrusDataset:
             all_revisions=all_revisions,
         )
 
-    # ------------------------------------------------------------------
-    # Dunder
-    # ------------------------------------------------------------------
+    @staticmethod
+    def versions(
+            source_path: str | Path | None = None,
+            offline: bool = False,
+    ) -> dict[str, bool]:
+        """Return the online and local Papyrus versions and whether each is local.
+
+        :param source_path: root directory for Papyrus data (default: pystow's home)
+        :param offline: use the bundled list of releases only (default: False)
+        :returns: ``{version: available locally}``, oldest first
+        """
+        try:
+            online = IO.get_papyrus_links(offline=offline)
+        except (OSError, ValueError):  # missing, unreadable or malformed links.json
+            online = {}
+        try:
+            local = IO.get_downloaded_versions(source_path)
+        except (OSError, ValueError):  # no/unreadable versions.json, unknown version string
+            local = []
+        # Canonical keys merge old- and new-format names of a release
+        known: dict[str, IO.PapyrusVersion] = {pv.version: pv for pv in local}
+        for key in online:
+            try:
+                pv = IO.PapyrusVersion(version=key)
+            except ValueError:  # listed for download but absent from aliases.json
+                continue
+            known.setdefault(pv.version, pv)
+        return {pv.version: pv in local for pv in sorted(known.values())}
 
     def __repr__(self) -> str:
         """Show the class name and its non-internal papyrus_params."""
@@ -1007,19 +915,6 @@ class PapyrusDataset:
         )
         return f'{type(self).__name__}<{params}>'
 
-
-# ---------------------------------------------------------------------------
-# Filter-method generation
-# ---------------------------------------------------------------------------
-#
-# PapyrusDataFilter and FPSubSim2Engine each wrap a handful of preprocess.py
-# filter functions with a thin "supply data/context, call preprocess.*, wrap
-# the result back into a PapyrusDataset" body. Writing those bodies out by
-# hand duplicates every preprocess.py parameter list a second time, with no
-# signal if the two drift apart. _FilterSpec/_build_filter_method/
-# _generate_filters generate that body from preprocess.py's own signature
-# instead, so a new parameter on a preprocess.* function is picked up here
-# automatically.
 
 @dataclass(frozen=True)
 class _FilterSpec:
@@ -1052,9 +947,10 @@ class _FilterSpec:
     #: required), because the OOP layer intentionally requires them
     #: explicitly even though preprocess.py defaults them
     required: frozenset = field(default_factory=frozenset)
-    #: optional callable run on self before delegating, e.g.
-    #: FPSubSim2Engine._ensure_loaded
-    pre_hook: Callable[[Any], None] | None = None
+    #: optional callable(self, call kwargs) run before delegating
+    pre_hook: Callable[[Any, Mapping[str, Any]], None] | None = None
+    #: extra keyword-only parameters passed to pre_hook only
+    hook_params: tuple[inspect.Parameter, ...] = ()
 
 
 def _build_filter_method(spec: _FilterSpec) -> Callable:
@@ -1076,21 +972,29 @@ def _build_filter_method(spec: _FilterSpec) -> Callable:
         elif local_name in spec.required:
             default = inspect.Parameter.empty
         params.append(p.replace(name=local_name, default=default, annotation=annotation))
+    params.extend(spec.hook_params)
+    hook_only = {p.name for p in spec.hook_params}
 
     new_sig = inspect.Signature(params, return_annotation='PapyrusDataset')
 
     def method(self, *args, **kwargs):
         bound = new_sig.bind(self, *args, **kwargs)
         bound.apply_defaults()
-        if spec.pre_hook is not None:
-            spec.pre_hook(self)
-        call_kwargs = {tname: getattr(self, attr) for tname, attr in spec.context.items()}
+        call_kwargs = {}
+        hook_kwargs = {}
         for local_name, value in bound.arguments.items():
             if local_name == 'self':
+                continue
+            if local_name in hook_only:
+                hook_kwargs[local_name] = value
                 continue
             if local_name in spec.optional_defaults and value is None:
                 value = spec.optional_defaults[local_name]()
             call_kwargs[spec.renames.get(local_name, local_name)] = value
+        if spec.pre_hook is not None:
+            spec.pre_hook(self, {**call_kwargs, **hook_kwargs})
+        # After the hook, which may set the database path
+        call_kwargs.update({tname: getattr(self, attr) for tname, attr in spec.context.items()})
         # Re-resolve preprocess.<target_name> at call time (not the `target`
         # captured above) so unittest.mock.patch on preprocess.* still works.
         # Routed through _apply_lazy so a not-yet-downloaded (_LazyBioactivity)
@@ -1115,10 +1019,6 @@ def _generate_filters(specs: list[_FilterSpec]) -> Callable[[type], type]:
         return cls
     return decorator
 
-
-# ---------------------------------------------------------------------------
-# PapyrusDataFilter
-# ---------------------------------------------------------------------------
 
 _PAPYRUS_DATA_FILTER_SPECS = [
     _FilterSpec(target_name='keep_quality'),
@@ -1183,10 +1083,6 @@ class PapyrusDataFilter:
         self.progress = progress
         return self
 
-    # ------------------------------------------------------------------
-    # Internal helper
-    # ------------------------------------------------------------------
-
     def _wrap(self, filtered_data) -> PapyrusDataset:
         """Wrap *filtered_data* in a new :class:`PapyrusDataset`."""
         return PapyrusDataset._from_data(
@@ -1195,13 +1091,7 @@ class PapyrusDataFilter:
             papyrus_params=self.papyrus_params,
         )
 
-    # Filter methods (keep_quality, keep_source, keep_activity_type,
-    # keep_accession, keep_protein_class, keep_organism, contains,
-    # not_contains, isin, not_isin) are attached by @_generate_filters above.
-    # Declarations below are for IDE autocomplete/mypy only - never executed,
-    # so they don't conflict with the real methods @_generate_filters
-    # attaches. Regenerate via scripts/generate_oop_filter_stubs.py if a
-    # preprocess.py filter's signature changes.
+    # Stubs for IDEs and mypy; regenerate with scripts/generate_oop_filter_stubs.py
     if TYPE_CHECKING:
         def keep_quality(self, min_quality: str = 'high') -> PapyrusDataset:
             """Keep only rows at or above the minimum required quality level."""
@@ -1250,9 +1140,8 @@ class PapyrusDataFilter:
             ...
 
 
-# ---------------------------------------------------------------------------
-# FPSubSim2Engine
-# ---------------------------------------------------------------------------
+#: Add a missing fingerprint without asking
+_FORCE_PARAM = inspect.Parameter('force', inspect.Parameter.KEYWORD_ONLY, default=False, annotation='bool')
 
 _FPSUBSIM2_SPECS = [
     _FilterSpec(
@@ -1260,26 +1149,28 @@ _FPSUBSIM2_SPECS = [
         renames={'smiles': 'molecule_smiles', 'fp': 'fingerprint'},
         context={'fpsubsim2_file': 'path'},
         optional_defaults={'fp': lambda: MorganFingerprint()},
-        pre_hook=lambda self: self._ensure_loaded(),
+        pre_hook=lambda self, kwargs: self._ensure_loaded(kwargs['fingerprint'], force=kwargs['force']),
+        hook_params=(_FORCE_PARAM,),
     ),
     _FilterSpec(
         target_name='keep_dissimilar', name='keep_dissimilar_molecules',
         renames={'smiles': 'molecule_smiles', 'fp': 'fingerprint'},
         context={'fpsubsim2_file': 'path'},
         optional_defaults={'fp': lambda: MorganFingerprint()},
-        pre_hook=lambda self: self._ensure_loaded(),
+        pre_hook=lambda self, kwargs: self._ensure_loaded(kwargs['fingerprint'], force=kwargs['force']),
+        hook_params=(_FORCE_PARAM,),
     ),
     _FilterSpec(
         target_name='keep_substructure', name='keep_substructure_molecules',
         renames={'smiles': 'molecule_smiles'},
         context={'fpsubsim2_file': 'path'},
-        pre_hook=lambda self: self._ensure_loaded(),
+        pre_hook=lambda self, kwargs: self._ensure_loaded(),
     ),
     _FilterSpec(
         target_name='keep_not_substructure', name='keep_not_substructure_molecules',
         renames={'smiles': 'molecule_smiles'},
         context={'fpsubsim2_file': 'path'},
-        pre_hook=lambda self: self._ensure_loaded(),
+        pre_hook=lambda self, kwargs: self._ensure_loaded(),
     ),
 ]
 
@@ -1323,10 +1214,6 @@ class FPSubSim2Engine:
         self.path = path
         self.progress = progress
         return self
-
-    # ------------------------------------------------------------------
-    # Internal
-    # ------------------------------------------------------------------
 
     def _resolve_path(self) -> Path:
         """Derive the default ``.h5`` path from ``papyrus_params``.
@@ -1394,28 +1281,115 @@ class FPSubSim2Engine:
                 n_shards=n_shards,
                 pattern_holder_bits=pattern_holder_bits,
             )
-            try:
-                self.fpsubsim2.create_from_papyrus(**create_kwargs)
-            except _NOT_AVAILABLE_LOCALLY:
-                download.download_papyrus(
-                    outdir=self.papyrus_params['source_path'],
-                    version=self.papyrus_params['version'].pystow_path_key,  # not .version: must match the folder key
-                    nostereo=not self.papyrus_params['is3d'],
-                    stereo=self.papyrus_params['is3d'],
-                    only_pp=False,
-                    structures=True,
-                    descriptors=None,
-                    progress=self.papyrus_params['download_progress'],
-                    disk_margin=self.papyrus_params['disk_margin'],
-                    keep_xz=self.papyrus_params['keep_original_files'],
-                )
-                self.fpsubsim2.create_from_papyrus(**create_kwargs)
+            self._ensure_structures()
+            self.fpsubsim2.create_from_papyrus(**create_kwargs)
         return Path(self.path)
 
-    def _ensure_loaded(self) -> None:
-        """Create the database if needed, then load it."""
+    def _ensure_structures(self) -> None:
+        """Download the structure file if missing."""
+        # Checked upfront: build errors are OSErrors too and must not trigger a download
+        try:
+            structures_ready = reader.molecular_structures_available(
+                is3d=self.papyrus_params['is3d'],
+                version=self.papyrus_params['version'],
+                source_path=self.papyrus_params['source_path'],
+            )
+        except _NOT_AVAILABLE_LOCALLY:
+            structures_ready = False
+        if not structures_ready:
+            download.download_papyrus(
+                outdir=self.papyrus_params['source_path'],
+                version=self.papyrus_params['version'].pystow_path_key,  # not .version: must match the folder key
+                nostereo=not self.papyrus_params['is3d'],
+                stereo=self.papyrus_params['is3d'],
+                only_pp=False,
+                structures=True,
+                descriptors=None,
+                progress=self.papyrus_params['download_progress'],
+                disk_margin=self.papyrus_params['disk_margin'],
+                keep_xz=self.papyrus_params['keep_original_files'],
+            )
+
+    def _ensure_loaded(self, fingerprint: Fingerprint | None = None, force: bool = False) -> None:
+        """Create the database if needed, load it and add *fingerprint* if missing."""
+        if fingerprint is not None:
+            if self.path is None:
+                self.path = self._resolve_path()
+            if not Path(self.path).is_file():
+                # Cheaper to build it in now than to add it later
+                wanted = self.fp if isinstance(self.fp, list) else [self.fp]
+                if repr(fingerprint) not in {repr(fp) for fp in wanted}:
+                    self.fp = [*wanted, fingerprint]
         self.create_fp_subsim_search()
         self.fpsubsim2.load(fpsubsim_path=self.path)
+        if fingerprint is not None and repr(fingerprint) not in self.fpsubsim2.available_fingerprints:
+            self._add_missing_fingerprint(fingerprint, force=force)
+
+    def _add_missing_fingerprint(self, fingerprint: Fingerprint, force: bool = False) -> None:
+        """Add *fingerprint* to the database, asking first unless *force*."""
+        missing = preprocess._missing_fingerprint_message(
+            fingerprint, self.fpsubsim2.available_fingerprints,
+        )
+        usage = self.fpsubsim2.fingerprint_disk_usage(fingerprint)
+        folder = Path(self.path).parent
+        free = IO.get_disk_space(folder)
+        size = tqdm.format_sizeof
+        sizes = [
+            f'Available: {size(free)}B',
+            f'Required:  up to {size(usage.peak)}B, while it is added',
+            f'Remaining: {size(free - usage.peak)}B, at the lowest point',
+            f'Database:  grows by up to {size(usage.added)}B',
+        ]
+        if free - usage.peak <= 0:
+            download._print_banner(
+                '🚫', 'Not enough disk space',
+                f'Adding the {fingerprint.name} fingerprint would leave no space on disk.',
+                *sizes,
+            )
+            raise ValueError(f'{missing}. There is not enough disk space to add it.')
+        disk_margin = self.papyrus_params['disk_margin']
+        margin_kept = IO.enough_disk_space(folder, usage.peak, disk_margin)
+        margin_line = (
+            f'⚠️ Less than the {disk_margin:.0%} of disk space kept free as a '
+            'safety margin (disk_margin) would be left.'
+        )
+
+        if not force:
+            download._print_banner(
+                '🧬', f'Add the {fingerprint.name} fingerprint?',
+                f'The FPSubSim2 database has no {fingerprint.name} fingerprints. '
+                'They can be added to it, which computes them for every molecule.',
+                *sizes,
+                *([] if margin_kept else [margin_line]),
+            )
+            if not self._confirmed('Add it to the database (Y/N): '):
+                raise ValueError(f'{missing}. Adding it was declined.')
+        elif not margin_kept:
+            download._print_banner(
+                '⚠️', f'Low disk space after adding the {fingerprint.name} fingerprint',
+                margin_line, *sizes,
+            )
+            if not self._confirmed('Add it anyway (Y/N): '):
+                raise ValueError(
+                    f'{missing}. Adding it was declined: it would leave less '
+                    f'than the {disk_margin:.0%} disk margin free.',
+                )
+        self._ensure_structures()
+        sd_file, total = subsim_search.papyrus_structures_file(
+            self.papyrus_params['version'], self.papyrus_params['is3d'],
+            self.papyrus_params['source_path'],
+        )
+        self.fpsubsim2.add_fingerprint(fingerprint, sd_file, progress=True, total=total)
+
+    @staticmethod
+    def _confirmed(question: str) -> bool:
+        """Ask *question*; True only for a yes, False if no input can be read."""
+        try:
+            answer = input(question)
+        except EOFError:
+            # Non-interactive run
+            return False
+        return answer.strip().upper() in ('Y', 'YES')
 
     def _set_data(
             self,
@@ -1425,10 +1399,6 @@ class FPSubSim2Engine:
         """Attach current bioactivity and protein data to this engine."""
         self.papyrus_bioactivity_data = papyrus_bioactivity_data
         self.papyrus_protein_data = papyrus_protein_data
-
-    # ------------------------------------------------------------------
-    # Internal helper
-    # ------------------------------------------------------------------
 
     def _wrap(self, filtered_data) -> PapyrusDataset:
         return PapyrusDataset._from_data(
@@ -1444,14 +1414,14 @@ class FPSubSim2Engine:
     if TYPE_CHECKING:
         def keep_similar_molecules(
                 self, smiles: str | list[str], fp: Fingerprint | None = None,
-                threshold: float = 0.7, cuda: bool = False,
+                threshold: float = 0.7, cuda: bool = False, *, force: bool = False,
         ) -> PapyrusDataset:
             """Keep only rows associated to molecules similar to the query."""
             ...
 
         def keep_dissimilar_molecules(
                 self, smiles: str | list[str], fp: Fingerprint | None = None,
-                threshold: float = 0.7, cuda: bool = False,
+                threshold: float = 0.7, cuda: bool = False, *, force: bool = False,
         ) -> PapyrusDataset:
             """Keep only rows associated to molecules **not** similar to the query."""
             ...
@@ -1464,10 +1434,6 @@ class FPSubSim2Engine:
             """Keep only rows associated to molecules that are **not** substructures of the query."""
             ...
 
-
-# ---------------------------------------------------------------------------
-# PapyrusMoleculeSet
-# ---------------------------------------------------------------------------
 
 class PapyrusMoleculeSet:
     """A set of molecular structures derived from a :class:`PapyrusDataset`.
@@ -1491,10 +1457,6 @@ class PapyrusMoleculeSet:
         self.papyrus_params: dict = {**dataset.papyrus_params, 'chunksize': chunksize}
         self.data: pl.DataFrame | Iterator | None = None
         self.num_rows: int | None = None
-
-    # ------------------------------------------------------------------
-    # Materialisation
-    # ------------------------------------------------------------------
 
     def _ensure_loaded(self, progress: bool) -> None:
         """Download the structure file (if needed) and read it - once."""
@@ -1567,10 +1529,6 @@ class PapyrusMoleculeSet:
         """Alias for :meth:`aggregate`."""
         return self.aggregate(progress=progress)
 
-    # ------------------------------------------------------------------
-    # Descriptors
-    # ------------------------------------------------------------------
-
     def molecular_descriptors(
             self,
             desc_type: str,
@@ -1592,10 +1550,6 @@ class PapyrusMoleculeSet:
             source.request_descriptors(desc_type)
         return descriptor_set
 
-    # ------------------------------------------------------------------
-    # Dunder
-    # ------------------------------------------------------------------
-
     def __repr__(self) -> str:
         """Show materialisation state, and the molecule count once materialised."""
         if self.data is None:
@@ -1604,10 +1558,6 @@ class PapyrusMoleculeSet:
             return f'{type(self).__name__}<iterator of molecules>'
         return f'{type(self).__name__}<{len(self.data)} molecules>'
 
-
-# ---------------------------------------------------------------------------
-# PapyrusDescriptorSet
-# ---------------------------------------------------------------------------
 
 class PapyrusDescriptorSet:
     """A set of molecular descriptors derived from a :class:`PapyrusDataset` or :class:`PapyrusMoleculeSet`.
@@ -1626,12 +1576,14 @@ class PapyrusDescriptorSet:
             desc_type: str,
             progress: bool = False,
     ) -> None:
-        """Record *dataset* and *desc_type*; nothing is loaded until :meth:`aggregate`."""
-        if desc_type not in reader._VALID_DESC_TYPES:
-            raise ValueError(
-                f'desc_type must be one of {sorted(reader._VALID_DESC_TYPES)}, '
-                f'got {desc_type!r}',
-            )
+        """Record *dataset* and *desc_type*; nothing is loaded until :meth:`aggregate`.
+
+        :raises ValueError: if *desc_type* is invalid
+        """
+        # Fail early: a download cannot fix an invalid descriptor type
+        reader.validate_molecular_descriptor_type(
+            desc_type, is3d=dataset.papyrus_params['is3d'],
+        )
         self._dataset = dataset
         self._desc_type = desc_type
         self._default_progress = progress
@@ -1703,20 +1655,12 @@ class PapyrusDescriptorSet:
         """Alias for :meth:`aggregate`."""
         return self.aggregate(progress=progress)
 
-    # ------------------------------------------------------------------
-    # Dunder
-    # ------------------------------------------------------------------
-
     def __repr__(self) -> str:
         """Show the descriptor type and materialisation state."""
         if self.data is None:
             return f'{type(self).__name__}<{self._desc_type}, not yet materialised>'
         return f'{type(self).__name__}<{self._desc_type}>'
 
-
-# ---------------------------------------------------------------------------
-# ProteinSet  (abstract base)
-# ---------------------------------------------------------------------------
 
 class ProteinSet(ABC):
     """Abstract base for protein-target set classes."""
@@ -1739,12 +1683,18 @@ class ProteinSet(ABC):
         Downloads the descriptor file if not yet available locally (except
         for ``'custom'`` - not Papyrus-hosted).
 
-        :param desc_type: descriptor type: ``'unirep'``, ``'custom'``, or a
-            ProDEC :class:`~prodec.Descriptor` / :class:`~prodec.Transform`
+        :param desc_type: descriptor type: ``'unirep'``, ``'prodec'``,
+            ``'custom'``, or a ProDEC :class:`~prodec.Descriptor` /
+            :class:`~prodec.Transform`
         :param progress: show progress while aggregating
         :param custom_descriptor_path: path to the custom TSV descriptor
             file; required (and only used) when *desc_type* is ``'custom'``
+        :raises ValueError: if *desc_type* is unknown or not shipped with this version
         """
+        # Fail early: a download cannot fix an invalid descriptor type
+        reader.validate_protein_descriptor_type(
+            desc_type, version=self.papyrus_params['version'],
+        )
         self.data = self.aggregate(progress)
         ids = self.data['target_id'].unique().to_list()
         if desc_type == 'custom':
@@ -1756,16 +1706,17 @@ class ProteinSet(ABC):
                 ids=ids,
                 verbose=progress,
             )
+        read_kwargs = dict(
+            desc_type=desc_type,
+            version=self.papyrus_params['version'],
+            chunksize=self.papyrus_params['chunksize'],
+            source_path=self.papyrus_params['source_path'],
+            ids=ids,
+            verbose=progress,
+            keep_original_files=self.papyrus_params['keep_original_files'],
+        )
         try:
-            return reader.read_protein_descriptors(
-                desc_type=desc_type,
-                version=self.papyrus_params['version'],
-                chunksize=self.papyrus_params['chunksize'],
-                source_path=self.papyrus_params['source_path'],
-                ids=ids,
-                verbose=progress,
-                keep_original_files=self.papyrus_params['keep_original_files'],
-            )
+            return reader.read_protein_descriptors(**read_kwargs)
         except _NOT_AVAILABLE_LOCALLY:
             download.download_papyrus(
                 outdir=self.papyrus_params['source_path'],
@@ -1782,12 +1733,9 @@ class ProteinSet(ABC):
                 disk_margin=self.papyrus_params['disk_margin'],
                 keep_xz=self.papyrus_params['keep_original_files'],
             )
-            return self.protein_descriptors(desc_type, progress)
+            # Retry the read only once, to avoid a download loop
+            return reader.read_protein_descriptors(**read_kwargs)
 
-
-# ---------------------------------------------------------------------------
-# PapyrusProteinSet
-# ---------------------------------------------------------------------------
 
 class PapyrusProteinSet(ProteinSet):
     """A set of protein targets derived from a :class:`PapyrusDataset`."""
@@ -1802,10 +1750,6 @@ class PapyrusProteinSet(ProteinSet):
         self.data = df
         self.papyrus_params = papyrus_params
         self.num_rows = num_proteins
-
-    # ------------------------------------------------------------------
-    # Materialisation
-    # ------------------------------------------------------------------
 
     def aggregate(self, progress: bool = False) -> pl.DataFrame:
         """Materialise the protein targets into a :class:`~polars.DataFrame`.
@@ -1833,20 +1777,12 @@ class PapyrusProteinSet(ProteinSet):
         """Alias for :meth:`aggregate`."""
         return self.aggregate(progress=progress)
 
-    # ------------------------------------------------------------------
-    # Dunder
-    # ------------------------------------------------------------------
-
     def __repr__(self) -> str:
         """Show the protein count, or that materialisation is still pending."""
         if not isinstance(self.data, pl.DataFrame):
             return f'{type(self).__name__}<iterator of proteins>'
         return f'{type(self).__name__}<{len(self.data)} proteins>'
 
-
-# ---------------------------------------------------------------------------
-# PapyrusPDBProteinSet
-# ---------------------------------------------------------------------------
 
 class PapyrusPDBProteinSet(ProteinSet):
     """A set of RCSB PDB protein structures matched to a :class:`PapyrusDataset`."""
@@ -1860,10 +1796,6 @@ class PapyrusPDBProteinSet(ProteinSet):
         self.data = df
         self.papyrus_params = papyrus_params
         self.num_rows: int | None = len(df) if isinstance(df, pd.DataFrame) else None
-
-    # ------------------------------------------------------------------
-    # Materialisation
-    # ------------------------------------------------------------------
 
     def aggregate(self, progress: bool = False) -> pd.DataFrame:
         """Materialise the PDB structures into a :class:`~pandas.DataFrame`.
@@ -1890,10 +1822,6 @@ class PapyrusPDBProteinSet(ProteinSet):
     def collect(self, progress: bool = False) -> pd.DataFrame:
         """Alias for :meth:`aggregate`."""
         return self.aggregate(progress=progress)
-
-    # ------------------------------------------------------------------
-    # Dunder
-    # ------------------------------------------------------------------
 
     def __repr__(self) -> str:
         """Show the structure count, or that materialisation is still pending."""

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Self
 
 import pyarrow.parquet as pq
-from rdkit import Chem, RDLogger
+from rdkit import Chem, rdBase
 from rdkit.Chem import (
     ForwardSDMolSupplier,
     MaeMolSupplier,
@@ -24,39 +24,31 @@ from rdkit.Chem import (
 )
 from tqdm.auto import tqdm
 
-from .IO import notebook_safe_ncols, widen_indeterminate_notebook_bar
+from .IO import PBAR_NCOLS, notebook_safe_ncols, widen_indeterminate_notebook_bar
 
 
 @contextmanager
 def suppress_rdkit_log() -> Generator[None]:
     """Temporarily silence RDKit's logger, always re-enabling it afterwards (even on error)."""
-    RDLogger.DisableLog('rdApp.*')  # type: ignore[attr-defined]
+    blocker = rdBase.BlockLogs()
     try:
         yield
     finally:
-        RDLogger.EnableLog('rdApp.*')  # type: ignore[attr-defined]
+        del blocker
 
-
-# ---------------------------------------------------------------------------
-# Type aliases
-# ---------------------------------------------------------------------------
 
 #: A source accepted by any supplier: a file path or an open file-like object.
 Source = str | Path | io.TextIOBase | io.BufferedIOBase
 
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
-
-#: Maps file extension → (compression label, open-function, binary?)
+#: Maps file extension -> (compression label, open-function, binary?)
 _COMPRESSION_MAP: dict = {
     '.xz':  ('lzma', lzma.open, True),
     '.gz':  ('zlib', gzip.open, True),
     '.bz2': ('bz2',  bz2.open,  True),
 }
 
-#: Maps molecular format extension → format label.
+#: Maps molecular format extension -> format label.
 _FORMAT_MAP: dict = {
     '.smi':  'smi',
     '.mae':  'mae',
@@ -102,10 +94,6 @@ def _detect_format(filename: str) -> str:
         f'Supported extensions: {list(_FORMAT_MAP)}',
     )
 
-
-# ---------------------------------------------------------------------------
-# ForwardMol2MolSupplier
-# ---------------------------------------------------------------------------
 
 class ForwardMol2MolSupplier:
     """A forward (streaming) Mol2 molecule supplier.
@@ -155,10 +143,6 @@ class ForwardMol2MolSupplier:
 
         self._iterator: Iterator | None = None
 
-    # ------------------------------------------------------------------
-    # Context-manager protocol
-    # ------------------------------------------------------------------
-
     def __enter__(self) -> Self:
         """Return self, supporting use as a context manager."""
         return self
@@ -166,10 +150,6 @@ class ForwardMol2MolSupplier:
     def __exit__(self, *_) -> None:
         """Close the supplier on context-manager exit."""
         self.close()
-
-    # ------------------------------------------------------------------
-    # Iteration
-    # ------------------------------------------------------------------
 
     def _iterate(self) -> Iterator[Chem.Mol | None]:
         self._buffer = self._handle.read(self._BUFFER_SIZE)
@@ -189,7 +169,7 @@ class ForwardMol2MolSupplier:
                 if more:
                     self._buffer += more
                 else:
-                    # EOF — emit whatever remains as the last record.
+                    # EOF - emit whatever remains as the last record.
                     if self._buffer.strip():
                         yield self._parse_block(self._buffer)
                     break
@@ -223,10 +203,6 @@ class ForwardMol2MolSupplier:
         if self._owns_handle:
             self._handle.close()
 
-
-# ---------------------------------------------------------------------------
-# ForwardSmilesMolSupplier
-# ---------------------------------------------------------------------------
 
 class ForwardSmilesMolSupplier:
     """A forward (streaming) SMILES molecule supplier.
@@ -265,7 +241,7 @@ class ForwardSmilesMolSupplier:
         self._iterator: Iterator | None = None
 
         if isinstance(fileobj, (str, Path)):
-            # Let RDKit handle the file natively — most efficient path.
+            # Let RDKit handle the file natively - most efficient path.
             self._handle = None
             self._owns_handle = False
             self._iterator = iter(
@@ -287,10 +263,6 @@ class ForwardSmilesMolSupplier:
                 f'file object, got {type(fileobj).__name__!r}.',
             )
 
-    # ------------------------------------------------------------------
-    # Context-manager protocol
-    # ------------------------------------------------------------------
-
     def __enter__(self) -> Self:
         """Return self, supporting use as a context manager."""
         return self
@@ -298,10 +270,6 @@ class ForwardSmilesMolSupplier:
     def __exit__(self, *_) -> None:
         """Close the supplier on context-manager exit."""
         self.close()
-
-    # ------------------------------------------------------------------
-    # Iteration
-    # ------------------------------------------------------------------
 
     def _iterate(self) -> Iterator[Chem.Mol | None]:
         """Stream molecules from a text-mode file object line by line."""
@@ -322,7 +290,7 @@ class ForwardSmilesMolSupplier:
                 if more:
                     self._buffer += more
                 else:
-                    # EOF — emit whatever is left.
+                    # EOF - emit whatever is left.
                     if self._buffer.strip():
                         yield self._parse_smiles_line(self._buffer)
                     break
@@ -340,7 +308,7 @@ class ForwardSmilesMolSupplier:
                     self.delimiter,
                     self.smilesColumn,
                     self.nameColumn,
-                    False,       # titleLine=False — we already handled it
+                    False,       # titleLine=False - we already handled it
                     self.sanitize,
                 ),
             )
@@ -362,10 +330,6 @@ class ForwardSmilesMolSupplier:
         """No-op; file handle is always owned by the caller or MolSupplier."""
         pass
 
-
-# ---------------------------------------------------------------------------
-# ForwardParquetSDMolSupplier
-# ---------------------------------------------------------------------------
 
 class ForwardParquetSDMolSupplier:
     """A forward (streaming) supplier over a structures Parquet file.
@@ -434,10 +398,6 @@ class ForwardParquetSDMolSupplier:
         self._parquet_file = None
 
 
-# ---------------------------------------------------------------------------
-# MolSupplier
-# ---------------------------------------------------------------------------
-
 class MolSupplier:
     """Unified molecule supplier with automatic format and compression detection.
 
@@ -486,11 +446,11 @@ class MolSupplier:
         :param kwargs: additional keyword arguments forwarded to the underlying
             RDKit supplier.  Three special keys are consumed here:
 
-            * ``start_id`` *(int, default 0)* – starting molecule index
-            * ``total`` *(int, default None)* – total molecules for the
+            * ``start_id`` *(int, default 0)* - starting molecule index
+            * ``total`` *(int, default None)* - total molecules for the
               progress bar
-            * ``show_progress`` *(bool, default False)* – display a tqdm bar
-            * ``desc`` *(str, default None)* – progress bar description
+            * ``show_progress`` *(bool, default False)* - display a tqdm bar
+            * ``desc`` *(str, default None)* - progress bar description
         :raises ValueError: if neither or both of *source* / *supplier* are
             given, or if a file-like object is provided without *format*.
         """
@@ -509,18 +469,14 @@ class MolSupplier:
         self._inner_supplier: Iterable[Chem.Mol | None] | None = None
         self._iterator: Iterator[tuple[int, Chem.Mol]] | None = None
 
-        # ------------------------------------------------------------------
-        # Branch 1: a pre-built supplier is given — nothing else to do.
-        # ------------------------------------------------------------------
+        # Branch 1: a pre-built supplier is given - nothing else to do.
         if supplier is not None:
             self._inner_supplier = supplier
             self.format      = None
             self.compression = None
             return
 
-        # ------------------------------------------------------------------
         # Branch 2: source is a filename or Path.
-        # ------------------------------------------------------------------
         if isinstance(source, (str, Path)):
             filename = str(source)
             self._owns_handle = True
@@ -533,7 +489,7 @@ class MolSupplier:
                 self._inner_supplier = ForwardParquetSDMolSupplier(filename, **kwargs)
                 return
 
-            # --- Detect / validate compression ---
+            # Detect / validate compression
             if compression is not None:
                 if compression not in self.VALID_COMPRESSION:
                     raise ValueError(
@@ -550,7 +506,7 @@ class MolSupplier:
                 label, open_fn, is_binary, inner_filename = _strip_compression_suffix(filename)
                 self.compression = label
 
-            # --- Detect / validate format ---
+            # Detect / validate format
             if format is not None:
                 if format not in self.VALID_FORMATS:
                     raise ValueError(
@@ -561,15 +517,13 @@ class MolSupplier:
             else:
                 self.format = _detect_format(inner_filename)
 
-            # --- Open stream in the correct mode ---
+            # Open stream in the correct mode
             stream_mode = self._stream_mode(self.format, is_binary)
             self._handle = open_fn(filename, stream_mode)
             self._inner_supplier = self._make_supplier(self.format, self._handle)
             return
 
-        # ------------------------------------------------------------------
         # Branch 3: source is an already-open file-like object.
-        # ------------------------------------------------------------------
         if isinstance(source, (io.TextIOBase, io.BufferedIOBase)):
             if format is None:
                 raise ValueError(
@@ -591,10 +545,6 @@ class MolSupplier:
             f'got {type(source).__name__!r}.',
         )
 
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _open_fn_for_label(label: str) -> tuple[Callable, bool]:
         """Return ``(open_fn, is_binary)`` for an explicit compression label."""
@@ -615,7 +565,7 @@ class MolSupplier:
         """
         if fmt in _BINARY_FORMATS:
             return 'rb'
-        # Text formats — ensure we get a str stream.
+        # Text formats - ensure we get a str stream.
         # lzma/gzip/bz2 default to binary; pass 'rt' to get text.
         return 'rt' if stream_is_binary else 'r'
 
@@ -651,10 +601,6 @@ class MolSupplier:
             return ForwardMol2MolSupplier(handle, **kw)
         raise ValueError(f'Unsupported format {fmt!r}')  # pragma: no cover - every VALID_FORMATS label is handled above
 
-    # ------------------------------------------------------------------
-    # Iteration-control setter (kept for backwards compatibility)
-    # ------------------------------------------------------------------
-
     def set_start_progress_total(
         self,
         start: int = 0,
@@ -674,10 +620,6 @@ class MolSupplier:
         self._iter_total    = total
         self._iter_desc     = desc
 
-    # ------------------------------------------------------------------
-    # Core generator
-    # ------------------------------------------------------------------
-
     def _processed_mol_supplier(self) -> Iterator[tuple[int, Chem.Mol]]:
         """Yield ``(mol_id, rdmol)`` pairs, skipping ``None`` entries.
 
@@ -691,7 +633,7 @@ class MolSupplier:
         if self._iter_progress:
             enumerated = tqdm(
                 enumerated, total=self._iter_total, desc=self._iter_desc,
-                ncols=notebook_safe_ncols(100),
+                ncols=notebook_safe_ncols(PBAR_NCOLS),
             )
             widen_indeterminate_notebook_bar(enumerated)
 
@@ -712,10 +654,6 @@ class MolSupplier:
                     stacklevel=2,
                 )
 
-    # ------------------------------------------------------------------
-    # Context-manager protocol
-    # ------------------------------------------------------------------
-
     def __enter__(self) -> Self:
         """Return self, supporting use as a context manager."""
         return self
@@ -723,10 +661,6 @@ class MolSupplier:
     def __exit__(self, *_) -> None:
         """Close the supplier on context-manager exit."""
         self.close()
-
-    # ------------------------------------------------------------------
-    # Iteration protocol
-    # ------------------------------------------------------------------
 
     def __iter__(self) -> Iterator[tuple[int, Chem.Mol]]:
         """Return an iterator over ``(mol_id, molecule)`` pairs."""
@@ -739,10 +673,6 @@ class MolSupplier:
         if self._iterator is None:
             self._iterator = self._processed_mol_supplier()
         return next(self._iterator)
-
-    # ------------------------------------------------------------------
-    # Cleanup
-    # ------------------------------------------------------------------
 
     def close(self) -> None:
         """Release the underlying file handle (if opened by this supplier)."""

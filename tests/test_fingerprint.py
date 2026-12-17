@@ -2,15 +2,13 @@
 
 """Unit tests for papyrus_scripts.fingerprint.
 
-Fingerprint *construction* and hashing only depend on RDKit (always
-available). Actually computing bitstrings via .get() additionally requires
-the optional FPSim2 dependency, and OBFingerprint-based fingerprints (FP2,
-FP3, FP4) additionally require openbabel; those tests are skipped when the
-optional dependency is not installed rather than being mocked, since the
-missing-dependency behaviour itself is part of what's under test.
+Missing optional dependencies are simulated by patching HAS_PYBEL/HAS_FPSIM2.
 """
 
+import contextlib
+import itertools
 import unittest
+from unittest.mock import patch
 
 from rdkit import Chem
 
@@ -18,6 +16,22 @@ from src.papyrus_scripts import fingerprint as fp
 
 FPSIM2_AVAILABLE = fp.HAS_FPSIM2
 PYBEL_AVAILABLE = fp.HAS_PYBEL
+
+
+@contextlib.contextmanager
+def without_optional_dependencies(openbabel: bool = False, fpsim2: bool = False):
+    """Pretend openbabel and/or FPSim2 are not installed."""
+    with patch.object(fp, 'HAS_PYBEL', fp.HAS_PYBEL and not openbabel), \
+            patch.object(fp, 'HAS_FPSIM2', fp.HAS_FPSIM2 and not fpsim2):
+        yield
+
+
+#: each way the optional dependencies can be missing, named for subTest
+MISSING_DEPENDENCIES = {
+    'openbabel': dict(openbabel=True),
+    'FPSim2': dict(fpsim2=True),
+    'openbabel and FPSim2': dict(openbabel=True, fpsim2=True),
+}
 
 # RDKit-based fingerprints (no openbabel).
 RDKIT_FP_CLASSES = [
@@ -92,13 +106,17 @@ class TestAllFingerprintsConstruct(unittest.TestCase):
                 self.assertIn(f.name, repr(f))
                 self.assertIn(f._hash, repr(f))
 
-    @unittest.skipIf(PYBEL_AVAILABLE and FPSIM2_AVAILABLE,
-                      'requires openbabel and/or FPSim2 to be missing')
     def test_openbabel_fingerprints_raise_import_error_when_deps_missing(self):
-        for cls in OB_FP_CLASSES:
-            with self.subTest(fingerprint=cls.__name__):
-                with self.assertRaises(ImportError):
-                    cls()
+        for cls, (missing, flags) in itertools.product(OB_FP_CLASSES, MISSING_DEPENDENCIES.items()):
+            with self.subTest(fingerprint=cls.__name__, missing=missing), \
+                    without_optional_dependencies(**flags), self.assertRaises(ImportError) as caught:
+                cls()
+            # The message names what is missing, and only that.
+            for dependency, installed in (('openbabel', PYBEL_AVAILABLE), ('FPSim2', FPSIM2_AVAILABLE)):
+                if dependency in missing or not installed:
+                    self.assertIn(dependency, str(caught.exception))
+                else:
+                    self.assertNotIn(dependency, str(caught.exception))
 
 
 class TestFingerprintLengthLookupByName(unittest.TestCase):
@@ -157,6 +175,15 @@ class TestGetFpFromName(unittest.TestCase):
         f = fp.get_fp_from_name('Morgan', nBits=128)
         self.assertEqual(f.length, 128)
 
+    def test_synonyms(self):
+        for name in ('RDKit', 'RDKitTopological', 'Topological'):
+            with self.subTest(name=name):
+                self.assertIsInstance(fp.get_fp_from_name(name), fp.RDKitTopologicalFingerprint)
+        for name in ('RDKitPattern', 'Pattern'):
+            with self.subTest(name=name):
+                self.assertIsInstance(fp.get_fp_from_name(name), fp.RDKPatternFingerprint)
+        self.assertEqual(fp.Fingerprint.from_name('Topological', fpSize=512).length, 512)
+
     def test_unknown_name_raises_value_error(self):
         # Regression test: the error message used to be a raw string
         # (r'Fingerprint {fp_name} not available'), so {fp_name} was never
@@ -166,19 +193,22 @@ class TestGetFpFromName(unittest.TestCase):
             fp.get_fp_from_name('NotAFingerprint')
         self.assertIn('NotAFingerprint', str(ctx.exception))
 
-    @unittest.skipIf(FPSIM2_AVAILABLE and PYBEL_AVAILABLE,
-                     'requires openbabel and/or FPSim2 to be missing')
     def test_unavailable_fingerprint_raises_value_error_not_import_error(self):
         # Regression test: get_fp_from_name used to instantiate every known
         # Fingerprint subclass to build its name lookup, so requesting *any*
         # fingerprint (even one with no optional dependencies) would crash
         # with an unrelated ImportError if openbabel/FPSim2 were missing.
-        with self.assertRaises(ValueError):
-            fp.get_fp_from_name('FP2')
-        # And fingerprints with no optional runtime dependency for construction
-        # must still be reachable.
-        f = fp.get_fp_from_name('MACCSKeys')
-        self.assertIsInstance(f, fp.MACCSKeysFingerprint)
+        for missing, flags in MISSING_DEPENDENCIES.items():
+            with self.subTest(missing=missing), without_optional_dependencies(**flags):
+                with self.assertRaises(ValueError):
+                    fp.get_fp_from_name('FP2')
+                # Fingerprints without optional dependencies are still found.
+                f = fp.get_fp_from_name('MACCSKeys')
+                self.assertIsInstance(f, fp.MACCSKeysFingerprint)
+
+    @unittest.skipUnless(FPSIM2_AVAILABLE and PYBEL_AVAILABLE, 'requires openbabel and FPSim2')
+    def test_openbabel_fingerprints_are_found_by_name_when_installed(self):
+        self.assertIsInstance(fp.get_fp_from_name('FP2'), fp.FP2Fingerprint)
 
 
 @unittest.skipUnless(FPSIM2_AVAILABLE, 'requires FPSim2')
@@ -229,14 +259,14 @@ class TestFingerprintGetWithOpenBabel(unittest.TestCase):
                 self.assertLessEqual(popcount, f.length)
 
 
-@unittest.skipIf(FPSIM2_AVAILABLE, 'documents behaviour when FPSim2 is missing')
 class TestFingerprintGetWithoutFPSim2(unittest.TestCase):
 
     def test_get_raises_import_error(self):
         mol = Chem.MolFromSmiles('CCO')
         f = fp.MorganFingerprint(nBits=64)
-        with self.assertRaises(ImportError):
+        with without_optional_dependencies(fpsim2=True), self.assertRaises(ImportError) as caught:
             f.get(mol)
+        self.assertIn('FPSim2', str(caught.exception))
 
 
 if __name__ == '__main__':
